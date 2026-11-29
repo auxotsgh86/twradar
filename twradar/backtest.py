@@ -487,6 +487,25 @@ def mix(a: list, b: list, w: float, split: str) -> dict:
     return o
 
 
+def equal_weight(hist: History, dates: list[str], universe: dict) -> dict[str, float]:
+    """股票池等權：每天把當天股票池裡每一檔的還原收盤報酬平均（每天重新平衡，不計成本）。
+    單日漲跌超過 11% 的視為資料錯誤略過（台股漲跌幅限制 10%）。"""
+    out = {}
+    for i in range(1, len(dates)):
+        d0, d = dates[i - 1], dates[i]
+        rs = []
+        for code in universe.get(d, {}):
+            a = hist.adj.get(code) or {}
+            p0, p1 = (a.get(d0) or {}).get("close"), (a.get(d) or {}).get("close")
+            if p0 and p1:
+                r = p1 / p0 - 1
+                if abs(r) <= 0.11:
+                    rs.append(r)
+        if rs:
+            out[d] = sum(rs) / len(rs)
+    return out
+
+
 def benchmarks(db: DB, hist: History, dates: list[str], split: str) -> dict:
     """對照：加權指數（價格指數，不含股息）、0050（還原股息，含 0.1425% 買進手續費）。"""
     out = {}
@@ -636,6 +655,7 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
                  and _h0.adj["0050"][d].get("close")]
     if len(bench0050) < 20:     # 沒有 0050（測試資料）就用加權指數
         bench0050 = [(d, hist.taiex[d]) for d in dates if hist.taiex.get(d)]
+    eqw = equal_weight(hist, dates, universe)
     for vi, (name, over) in enumerate(cfg.variants):
         S, pover = apply_variant(settings, over)
         P = {**P0, **pover}
@@ -655,7 +675,8 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
         pf = {str(n): portfolio(trades, hist, dates, cfg.split, n, fee_, tax_) for n in SLOTS}
         pf.update({f"{n}排序": portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True) for n in RANKED})
         # 報酬拆解：扣掉跟著 0050 動的部分（β）之後，還剩多少 α（見 alpha.py）
-        res["alpha"] = {k: decompose(pf[k]["full"], bench0050, cfg.split) for k in ("10排序", "20排序", "30排序") if k in pf}
+        res["alpha"] = {k: decompose(pf[k]["full"], bench0050, cfg.split, extra={"股票池等權": eqw})
+                        for k in ("10排序", "20排序", "30排序") if k in pf}
         if vi == 0:
             full0 = {k: v.pop("full") for k, v in pf.items()}
             res["portfolio"] = pf

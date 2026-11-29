@@ -1978,6 +1978,26 @@ class AlphaTests(unittest.TestCase):
         self.assertAlmostEqual(d["alphaAnnPct"], 0.0, delta=0.05)
         self.assertAlmostEqual(d["betaMatchedPct"], d["totalPct"], delta=0.5)
 
+    def test_two_factor(self):
+        """策略其實只是持有「股票池等權」：兩因子之後 α≈0；只對 0050 時看起來有 α。"""
+        import random
+        from twradar.alpha import decompose
+        rnd = random.Random(5)
+        n = 500
+        days = [f"D{i:04d}" for i in range(n)]
+        m = [rnd.gauss(0.0004, 0.012) for _ in range(n)]
+        eq = [0.8 * x + 0.0008 + rnd.gauss(0, 0.006) for x in m]          # 等權：小型股溢酬
+        b, s = [(days[0], 1.0)], [(days[0], 1.0)]
+        for i in range(1, n):
+            b.append((days[i], b[-1][1] * (1 + m[i])))
+            s.append((days[i], s[-1][1] * (1 + 0.5 * eq[i] + rnd.gauss(0, 0.002))))
+        d = decompose(s, b, extra={"等權": {days[i]: eq[i] for i in range(1, n)}})["全期"]
+        self.assertGreater(d["alphaAnnPct"], 3)                        # 只看 0050：誤以為有 α
+        mm = d["multi"]
+        self.assertAlmostEqual(mm["betas"]["等權"], 0.5, delta=0.05)
+        self.assertLess(abs(mm["alphaAnnPct"]), 2.5)                   # 兩因子：α 消失
+        self.assertLess(abs(mm["tAlpha"]), 2)
+
     def test_short_series(self):
         from twradar.alpha import decompose
         s, b, _ = self._series(n=10)

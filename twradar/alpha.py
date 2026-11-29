@@ -61,6 +61,66 @@ def ols_hac(y: list[float], x: list[float], lags: int | None = None) -> dict | N
     return {"n": n, "a": a, "b": b, "seA": se_a, "seB": se_b, "r2": r2, "sdE": sd_e, "lags": L}
 
 
+def _solve(A: list[list[float]], b: list[float]) -> list[float] | None:
+    """高斯消去法解 A·x = b（小矩陣）。"""
+    n = len(A)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(M[r][c]))
+        if abs(M[p][c]) < 1e-18:
+            return None
+        M[c], M[p] = M[p], M[c]
+        for r in range(n):
+            if r != c:
+                f = M[r][c] / M[c][c]
+                for k in range(c, n + 1):
+                    M[r][k] -= f * M[c][k]
+    return [M[i][n] / M[i][i] for i in range(n)]
+
+
+def _inv(A: list[list[float]]) -> list[list[float]] | None:
+    n = len(A)
+    cols = []
+    for j in range(n):
+        x = _solve(A, [1.0 if i == j else 0.0 for i in range(n)])
+        if x is None:
+            return None
+        cols.append(x)
+    return [[cols[j][i] for j in range(n)] for i in range(n)]
+
+
+def ols_multi(y: list[float], xs: list[list[float]], lags: int | None = None) -> dict | None:
+    """y = a + Σ b_k·x_k + e，Newey–West 標準誤。xs：每個因子一條序列。"""
+    n, k = len(y), len(xs) + 1
+    if n < 20 + k:
+        return None
+    X = [[1.0] + [x[t] for x in xs] for t in range(n)]
+    XtX = [[sum(X[t][i] * X[t][j] for t in range(n)) for j in range(k)] for i in range(k)]
+    inv = _inv(XtX)
+    if inv is None:
+        return None
+    Xty = [sum(X[t][i] * y[t] for t in range(n)) for i in range(k)]
+    beta = [sum(inv[i][j] * Xty[j] for j in range(k)) for i in range(k)]
+    e = [y[t] - sum(beta[i] * X[t][i] for i in range(k)) for t in range(n)]
+    my = sum(y) / n
+    sst = sum((v - my) ** 2 for v in y)
+    L = lags if lags is not None else int(4 * (n / 100) ** (2 / 9))
+    g = [[e[t] * X[t][i] for i in range(k)] for t in range(n)]
+    S = [[0.0] * k for _ in range(k)]
+    for lag in range(L + 1):
+        w = 1.0 if lag == 0 else 1 - lag / (L + 1)
+        for t in range(lag, n):
+            u, v = g[t], g[t - lag]
+            for i in range(k):
+                for j in range(k):
+                    c = u[i] * v[j]
+                    S[i][j] += w * (c if lag == 0 else c + v[i] * u[j])
+    M = [[sum(inv[i][m] * S[m][j] for m in range(k)) for j in range(k)] for i in range(k)]
+    V = [[sum(M[i][m] * inv[m][j] for m in range(k)) for j in range(k)] for i in range(k)]
+    se = [math.sqrt(max(V[i][i], 0)) for i in range(k)]
+    return {"n": n, "coef": beta, "se": se, "r2": 1 - sum(v * v for v in e) / sst if sst > 0 else None, "lags": L}
+
+
 def _compound(rs: list[float]) -> float:
     v = 1.0
     for r in rs:
@@ -68,10 +128,12 @@ def _compound(rs: list[float]) -> float:
     return v - 1
 
 
-def decompose(curve: list, bench: list, split: str | None = None, window: int = 60) -> dict:
-    """curve／bench：[(date, value)…]（可以是不同頻率的日期，只取兩邊都有的日子）。"""
+def decompose(curve: list, bench: list, split: str | None = None, window: int = 60,
+              extra: dict[str, dict[str, float]] | None = None) -> dict:
+    """curve／bench：[(date, value)…]（可以是不同頻率的日期，只取兩邊都有的日子）。
+    extra：另外的因子 {名稱: {date: 當日報酬}}（例如股票池等權）；有的話另做多因子拆解。"""
     rs, rb = daily_returns(curve), daily_returns(bench)
-    days = sorted(set(rs) & set(rb))
+    days = sorted(set(rs) & set(rb) & set.intersection(*(set(v) for v in extra.values())) if extra else set(rs) & set(rb))
     parts = {"全期": days}
     if split:
         parts["樣本內"] = [d for d in days if d < split]
@@ -91,6 +153,20 @@ def decompose(curve: list, bench: list, split: str | None = None, window: int = 
             "irAnn": round(f["a"] / f["sdE"] * math.sqrt(252), 2) if f["sdE"] else None,
             "totalPct": round(_compound(y) * 100, 2), "benchPct": round(_compound(x) * 100, 2),
             "betaMatchedPct": round(matched * 100, 2), "lags": f["lags"]}
+        if extra:
+            names = list(extra)
+            out[name]["extraPct"] = {nm: round(_compound([extra[nm][d] for d in ds]) * 100, 2) for nm in names}
+            m = ols_multi(y, [x] + [[extra[nm][d] for d in ds] for nm in names])
+            if m:
+                c, se = m["coef"], m["se"]
+                fitted = _compound([sum(c[1 + j] * f_ for j, f_ in enumerate([xi] + [extra[nm][d] for nm in names]))
+                                    for xi, d in zip(x, ds)])
+                out[name]["multi"] = {"alphaAnnPct": round(c[0] * 252 * 100, 2), "tAlpha": round(c[0] / se[0], 2) if se[0] else None,
+                                      "betas": {"0050": round(c[1], 3), **{nm: round(c[2 + j], 3) for j, nm in enumerate(names)}},
+                                      "tBetas": {"0050": round(c[1] / se[1], 2) if se[1] else None,
+                                                 **{nm: round(c[2 + j] / se[2 + j], 2) if se[2 + j] else None for j, nm in enumerate(names)}},
+                                      "r2": round(m["r2"], 3) if m["r2"] is not None else None,
+                                      "factorMatchedPct": round(fitted * 100, 2)}
     # 滾動 β 與 α：看是不是穩定（不是只靠某一段）
     roll_b, roll_a = [], []
     for i in range(window, len(days) + 1, 5):
@@ -120,6 +196,17 @@ def render(title: str, d: dict) -> list[str]:
             continue
         L.append(f"{k:<6}{x['n']:>6}{x['beta']:>7}{x['alphaAnnPct']:>+9.2f}{x['tAlpha'] if x['tAlpha'] is not None else '—':>8}"
                  f"{x['r2']:>7}{x['totalPct']:>+9.2f}{x['benchPct']:>+9.2f}{x['betaMatchedPct']:>+9.2f}")
+    multi = [(k, d[k]) for k in ("全期", "樣本內", "樣本外") if d.get(k, {}).get("multi")]
+    if multi:
+        nm = [x for x in multi[0][1]["multi"]["betas"] if x != "0050"]
+        L.append(f"兩因子（0050＋{'、'.join(nm)}）：α 是扣掉兩者之後剩下的；因子對等＝用同樣曝險持有兩個因子的報酬")
+        L.append(f"{'':<6}{'β 0050':>8}{'β ' + nm[0]:>10}{'α 年化%':>9}{'α t 值':>8}{'R²':>7}{'策略%':>9}"
+                 f"{nm[0] + '%':>9}{'因子對等%':>10}")
+        for k, x in multi:
+            m = x["multi"]
+            L.append(f"{k:<6}{m['betas']['0050']:>8}{m['betas'][nm[0]]:>10}{m['alphaAnnPct']:>+9.2f}"
+                     f"{m['tAlpha'] if m['tAlpha'] is not None else '—':>8}{m['r2']:>7}{x['totalPct']:>+9.2f}"
+                     f"{x['extraPct'][nm[0]]:>+9.2f}{m['factorMatchedPct']:>+10.2f}")
     r = d.get("滾動")
     if r:
         L.append(f"滾動 {r['window']} 日（{r['n']} 段）：β 10/50/90 分位 {r['beta']}；α 年化 10/50/90 分位 {r['alphaAnnPct']}；"
