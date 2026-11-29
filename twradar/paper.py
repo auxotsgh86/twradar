@@ -13,6 +13,7 @@
 - 隔天開盤成交：賣出先、買進後；停牌沒有開盤價的，賣單留到下一個有成交的日子，買單取消。
 - 計價用還原股價（除權息不會讓資產憑空減少）；手續費、證交稅依設定扣除。
 - 對照：同一天開始持有 0050（還原股息）。
+- 熔斷：每本帳從高點回落 ≥ 15% 時不下新的買單（持有中的照規則出場），回到 −10% 以內才恢復。
 - 只從「上線後」的日子往後記錄：補抓歷史資料時不記（見 jobs.Crawler.track）。
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ from .db import DB
 from .tracking import WARMUP, _back, _quarter_start, _trading, rules_version
 
 BOOKS = (10, 20, 30)
+BREAKER = (15.0, 10.0)    # 熔斷：回落 ≥ 15% 停止上車、回到 −10% 以內恢復（與回溯 backtest.BREAKER 相同）
 BENCH = "0050"
 
 
@@ -169,8 +171,18 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                     c.execute("INSERT OR REPLACE INTO paper_order(book,code,side,sig_date,rule,why,score) VALUES(?,?,?,?,?,?,?)",
                               (book, cd, "sell", d, h.get("rule") or "", "、".join((h.get("reasons") or [])[:3]), None))
                     sells += 1
-            # 3. 收盤判定：上車候選，依分數填滿空出的份數
-            free = book - len(pos) + sells
+            # 3. 收盤計價與熔斷（回落 ≥ BREAKER[0]% 停止上車，回到 BREAKER[1]% 以內才恢復）
+            held = sum((_units(hist, p, fee) or 0) * (_last(hist, cd, d) or 0) for cd, p in pos.items())
+            eq = cash + held
+            if prev_nav and prev_nav["peak"]:
+                peak = max(eq, prev_nav["peak"])
+            else:   # 舊紀錄沒有 peak：用歷史最高資產
+                hi = db.one("SELECT MAX(equity) AS m FROM paper_nav WHERE book=?", (book,))["m"]
+                peak = max(eq, hi or eq)
+            dd = (eq / peak - 1) * 100
+            halted = dd <= -BREAKER[0] or (bool(prev_nav and prev_nav["halted"]) and dd <= -BREAKER[1])
+            # 4. 收盤判定：上車候選，依分數填滿空出的份數（熔斷時不下新的買單）
+            free = 0 if halted else book - len(pos) + sells
             cands = []
             for cd in uni:
                 if cd in pos:
@@ -181,8 +193,6 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
             for _, cd, sig, sc in sorted(cands)[:max(0, free)]:
                 c.execute("INSERT OR REPLACE INTO paper_order(book,code,side,sig_date,rule,why,score) VALUES(?,?,?,?,?,?,?)",
                           (book, cd, "buy", d, sig.get("rule") or "", "、".join((sig.get("entryReasons") or [])[:3]), sc))
-            # 4. 收盤計價
-            held = sum((_units(hist, p, fee) or 0) * (_last(hist, cd, d) or 0) for cd, p in pos.items())
             b0, b1 = _last(hist, BENCH, prev) if prev else None, _last(hist, BENCH, d)
             if prev_nav is None:
                 bench = 1.0 if b1 else None
@@ -190,8 +200,9 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                 bench = prev_nav["bench"] * b1 / b0
             else:
                 bench = prev_nav["bench"]
-            nav_rows.append((book, d, cash + held, cash, len(pos), bench, ver, len(cands)))
-        c.executemany("INSERT OR REPLACE INTO paper_nav(book,date,equity,cash,npos,bench,version,cands) VALUES(?,?,?,?,?,?,?,?)", nav_rows)
+            nav_rows.append((book, d, eq, cash, len(pos), bench, ver, len(cands), int(halted), peak))
+        c.executemany("INSERT OR REPLACE INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?)", nav_rows)
         c.executemany("INSERT INTO paper_log(book,date,code,side,px,amount,ret,rule,why,sig_date,version) VALUES(?,?,?,?,?,?,?,?,?,?,?)", logs)
     if names:
         db.set_setting("paperNames", {**(db.get_setting("paperNames") or {}), **{k: v for k, v in names.items() if v}})
@@ -226,10 +237,14 @@ def summary(db: DB, books=BOOKS, log_n: int = 40) -> dict:
         logs = [dict(r, name=names.get(r["code"], "")) for r in
                 db.q("SELECT * FROM paper_log WHERE book=? ORDER BY date DESC, id DESC LIMIT ?", (book, log_n))]
         sold = [r["ret"] for r in db.q("SELECT ret FROM paper_log WHERE book=? AND side='賣出'", (book,)) if r["ret"] is not None]
-        orders = [dict(r, name=names.get(r["code"], "")) for r in db.q("SELECT * FROM paper_order WHERE book=? ORDER BY side DESC, score DESC", (book,))]
+        orders = [dict(r, name=names.get(r["code"], ""), close=px.get(r["code"]))
+                  for r in db.q("SELECT * FROM paper_order WHERE book=? ORDER BY side DESC, score DESC", (book,))]
+        pk = nav[-1].get("peak") or max(r["equity"] for r in nav)
         out["books"].append({
             "slots": book, "start": nav[0]["date"], "latest": last, "days": len(nav),
             "totalPct": round((eq - 1) * 100, 2),
+            "halted": bool(nav[-1].get("halted")), "ddPct": round((eq / pk - 1) * 100, 2) if pk else None,
+            "breaker": list(BREAKER),
             "benchPct": round((nav[-1]["bench"] - 1) * 100, 2) if nav[-1]["bench"] is not None else None,
             "maxDD": _dd([r["equity"] for r in nav]), "benchMaxDD": _dd([r["bench"] for r in nav]),
             "cashPct": round(nav[-1]["cash"] / eq * 100, 1) if eq else None, "npos": nav[-1]["npos"],

@@ -874,6 +874,33 @@ document.addEventListener("click", ev => { const b = ev.target.closest("[data-ho
 
 /* ---------- 頁面：實盤追蹤（紙上投資組合） ---------- */
 let paperBook = 30;
+let _paperCap = 0;
+/* 衛星資金：只存在這台瀏覽器（localStorage 不能用時只留在記憶體） */
+function paperCapital(v) {
+  if (v !== undefined) {
+    _paperCap = v;
+    try { localStorage.setItem("twradar.paperCapital", String(v)); } catch (e) { /* 不能存就算了 */ }
+    return v;
+  }
+  if (_paperCap) return _paperCap;
+  try { _paperCap = +localStorage.getItem("twradar.paperCapital") || 0; } catch (e) { _paperCap = 0; }
+  return _paperCap;
+}
+/* 買單換成張數：每檔＝資金 ÷ 份數 ÷ 參考價（股），整張以外用零股 */
+function lotText(capital, slots, price) {
+  if (!capital || !price) return "—";
+  const sh = Math.floor(capital / slots / price);
+  if (sh <= 0) return "不足 1 股";
+  const lots = Math.floor(sh / 1000), odd = sh % 1000;
+  return [lots ? `${lots} 張` : "", odd ? `${odd} 股（零股）` : ""].filter(Boolean).join("＋") + `<div class="small muted">約 ${fmt(sh * price, 0)} 元</div>`;
+}
+function orderRows(b) {
+  if (!b.orders.length) return `<tr><td class="l muted" colspan="7">（無）</td></tr>`;
+  const cap = paperCapital();
+  return b.orders.map(r => `<tr><td class="l">${r.side === "sell" ? "賣出" : "買進"}</td><td class="l"><a href="#/stock/${esc(r.code)}">${esc(r.code)}</a> ${esc(r.name || "")}</td>`
+    + `<td class="num">${fmt(r.close, 2)}</td><td class="num">${r.side === "sell" ? "全部" : lotText(cap, b.slots, r.close)}</td>`
+    + `<td class="l num">${esc(r.sig_date)}</td><td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td><td class="num">${fmt(r.score, 1)}</td></tr>`).join("");
+}
 const upDown = v => isNum(v) ? `<span style="color:${v > 0 ? "var(--up)" : v < 0 ? "var(--down)" : "inherit"}">${fmtP(v)}</span>` : "—";
 async function viewPaper() {
   $("#view").innerHTML = `<div class="panel empty">載入中…</div>`;
@@ -901,13 +928,20 @@ async function viewPaper() {
       <div><div class="small"><span style="color:var(--up)">━</span> 訊號組合　<span style="color:var(--na)">━</span> 0050（累積報酬 %）</div>${chart}</div>
       <h3>持有中</h3><div class="tablewrap"><table><thead><tr><th class="l">股票</th><th class="l">買進日</th><th>買進價</th><th>收盤</th><th>報酬</th><th class="l">規則</th></tr></thead><tbody>
         ${rows(b.positions, r => `<tr><td class="l">${link(r)}</td><td class="l num">${esc(r.entry)}</td><td class="num">${fmt(r.entryPx, 2)}</td><td class="num">${fmt(r.close, 2)}</td><td class="num">${upDown(r.retPct)}</td><td class="l">${esc(r.rule)}</td></tr>`)}</tbody></table></div>
-      <h3>明天開盤要執行</h3><div class="tablewrap"><table><thead><tr><th class="l">動作</th><th class="l">股票</th><th class="l">判定日</th><th class="l">原因</th><th>分數</th></tr></thead><tbody>
-        ${rows(b.orders, r => `<tr><td class="l">${r.side === "sell" ? "賣出" : "買進"}</td><td class="l">${link(r)}</td><td class="l num">${esc(r.sig_date)}</td><td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td><td class="num">${fmt(r.score, 1)}</td></tr>`)}</tbody></table></div>
+      <h3>明天開盤要執行</h3>
+      ${b.halted ? `<div class="banner small" style="border-color:var(--down)">⚠ 熔斷中：組合從高點回落 ${fmt(b.ddPct, 1)}%（達 ${b.breaker[0]}%），暫停新的上車；回到 −${b.breaker[1]}% 以內才恢復。持有中的照規則出場。</div>`
+        : `<div class="small muted">熔斷：組合從高點回落 ${fmt(b.ddPct, 1)}%（達 −${b.breaker[0]}% 會暫停上車）</div>`}
+      <div class="row small"><label for="pcap">衛星資金目前市值（元）</label><input id="pcap" type="number" min="0" step="10000" style="width:10em" value="${paperCapital() || ""}" placeholder="例如 1000000">
+        <span class="muted">只存在這台瀏覽器；用來把買單換成張數（每檔＝資金 ÷ ${b.slots}）</span></div>
+      <div class="tablewrap"><table><thead><tr><th class="l">動作</th><th class="l">股票</th><th>參考價</th><th>建議數量</th><th class="l">判定日</th><th class="l">原因</th><th>分數</th></tr></thead><tbody id="porders">
+        ${orderRows(b)}</tbody></table></div>
+      <p class="small muted">參考價是最新收盤價，實際以開盤價成交；建議數量＝（資金 ÷ 份數）÷ 參考價，整張以外的部分用零股。賣出＝這檔全部賣掉。下單前請自行確認。</p>
       <h3>最近成交</h3><div class="tablewrap"><table><thead><tr><th class="l">成交日</th><th class="l">動作</th><th class="l">股票</th><th>價格</th><th>報酬</th><th class="l">原因</th></tr></thead><tbody>
         ${rows(b.log, r => `<tr><td class="l num">${esc(r.date)}</td><td class="l">${esc(r.side)}</td><td class="l">${link(r)}</td><td class="num">${fmt(r.px, 2)}</td><td class="num">${upDown(r.ret)}</td><td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td></tr>`)}</tbody></table></div>
       <p class="small muted">紙上模擬，不是實際下單；成交價用開盤價，實際可能有滑價。至少累積幾個月、經歷過一次明顯修正，才足以判斷訊號是否真的有效。</p>
     </section>`;
     $("#pbook").addEventListener("change", ev => { paperBook = +ev.target.value; draw(); });
+    $("#pcap").addEventListener("input", ev => { paperCapital(+ev.target.value || 0); $("#porders").innerHTML = orderRows(b); });
   };
   draw();
 }

@@ -416,7 +416,8 @@ def run_paper(cfg, args) -> int:
         return 0
     for b in s["books"]:
         print(f"{b['slots']:>2} 份｜{b['start']}～{b['latest']}（{b['days']} 天）｜資產 {b['totalPct']:+.2f}%（回落 {b['maxDD']}%）"
-              f"｜0050 {b['benchPct'] if b['benchPct'] is not None else '—'}%（回落 {b['benchMaxDD']}%）"
+              + ("｜⚠ 熔斷中" if b.get("halted") else "")
+              + f"｜0050 {b['benchPct'] if b['benchPct'] is not None else '—'}%（回落 {b['benchMaxDD']}%）"
               f"｜持股 {b['npos']} 檔、現金 {b['cashPct']}%｜已出場 {b['closed']} 筆"
               + (f"，勝率 {b['winPct']}%，平均 {b['avgRet']:+.2f}%" if b["closed"] else "")
               + (f"｜明天開盤：買 {sum(o['side'] == 'buy' for o in b['orders'])}、賣 {sum(o['side'] == 'sell' for o in b['orders'])}"))

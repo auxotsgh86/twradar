@@ -1389,6 +1389,18 @@ class BacktestTests(unittest.TestCase):
             paper.step(self.db, S, self.dates[-1])
             again = [dict(x) for x in self.db.q("SELECT * FROM paper_nav WHERE date<=? ORDER BY book, date", (ds[-1],))]
             self.assertEqual(first, again)
+            # 熔斷：前一天的高點是 1.3（現在 1.0，回落 23%）→ 有上車候選也不下新的買單
+            sd = buys[0]["sig_date"]
+            paper.reset(self.db)
+            with self.db.tx() as c:
+                c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                          "VALUES(10,?,1,1,0,1,'t',0,0,1.3)", (self.dates[self.dates.index(sd) - 1],))
+            paper.step(self.db, S, sd, books=(10,))
+            n1 = self.db.one("SELECT * FROM paper_nav WHERE book=10 AND date=?", (sd,))
+            self.assertEqual(n1["halted"], 1)
+            self.assertGreater(n1["cands"], 0, "這天要有上車候選，熔斷才有意義")
+            self.assertIsNone(self.db.one("SELECT 1 AS x FROM paper_order WHERE book=10 AND side='buy'"))
+            self.assertTrue(paper.summary(self.db)["books"][0]["halted"])
             # 賣出：2330 在高檔買進後一路下跌，應該會出場，隔天開盤賣出、資產回到現金
             paper.reset(self.db)
             d0 = self.dates[118]

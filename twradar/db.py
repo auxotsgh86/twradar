@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS tickflow (          -- 逐筆成交每日彙總（張
 );
 CREATE TABLE IF NOT EXISTS paper_nav (         -- 實盤追蹤（紙上投資組合）：每本帳（資金份數）每天收盤的資產；只往後記錄，不重算
   book INTEGER NOT NULL, date TEXT NOT NULL, equity REAL, cash REAL, npos INTEGER, bench REAL, version TEXT, cands INTEGER,
+  halted INTEGER DEFAULT 0, peak REAL,
   PRIMARY KEY (book, date)
 );
 CREATE TABLE IF NOT EXISTS paper_pos (         -- 實盤追蹤：持有中（alloc＝投入金額，含手續費；entry_px＝成交當天原始開盤價）
@@ -110,6 +111,11 @@ class DB:
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(macro)")}
             if "breadth200" not in cols:   # 2026-11-21 新增：長期廣度（站上 200 日線）
                 self.conn.execute("ALTER TABLE macro ADD COLUMN breadth200 REAL")
+                self.conn.commit()
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(paper_nav)")}
+            if "halted" not in cols:      # 2026-11-29 新增：熔斷狀態
+                self.conn.execute("ALTER TABLE paper_nav ADD COLUMN halted INTEGER DEFAULT 0")
+                self.conn.execute("ALTER TABLE paper_nav ADD COLUMN peak REAL")
                 self.conn.commit()
 
     @contextmanager
