@@ -1478,7 +1478,8 @@ class BacktestTests(unittest.TestCase):
             self.assertIn(k, html_)
         res = json.loads((out / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(len(res["results"]), 5)
-        self.assertEqual(set(res["results"][0]["portfolio"]), {"5", "10", "20", "30", "50", "10排序", "20排序", "30排序", "50排序"})
+        self.assertEqual(set(res["results"][0]["portfolio"]), {"5", "10", "20", "30", "50", "10排序", "20排序", "30排序", "50排序"}
+                         | {f"{n}排序·{k}" for n in (20, 30) for k in ("風險部位", "熔斷", "風險＋熔斷")})
         self.assertIn("加權指數", res["benchmarks"])
         self.assertIn("total", res["results"][1]["portfolio"]["10"])
         self.assertIn("total", res["results"][1]["portfolio"]["30排序"])
@@ -2002,6 +2003,45 @@ class AlphaTests(unittest.TestCase):
         from twradar.alpha import decompose
         s, b, _ = self._series(n=10)
         self.assertNotIn("beta", decompose(s, b)["全期"])
+
+
+class SizingTests(unittest.TestCase):
+    """部位大小（風險部位）與熔斷。"""
+
+    def _hist(self, paths):
+        from types import SimpleNamespace
+        adj = {c: {d: {"open": p, "high": p * (1 + hl), "low": p * (1 - hl), "close": p} for d, p, hl in rows}
+               for c, rows in paths.items()}
+        return SimpleNamespace(adj=adj, qd={c: sorted(a) for c, a in adj.items()})
+
+    def test_stop_distance(self):
+        from twradar.backtest import stop_distance
+        days = [f"2026{1 + i // 28:02d}{1 + i % 28:02d}" for i in range(30)]
+        h = self._hist({"A": [(d, 100, 0.01) for d in days], "B": [(d, 100, 0.10) for d in days]})
+        self.assertEqual(stop_distance(h, "A", days[25]), 4.0)     # 真實波幅 2% × 2
+        self.assertEqual(stop_distance(h, "B", days[25]), 10.0)    # 上限 10%
+        self.assertIsNone(stop_distance(h, "A", days[5]))
+
+    def test_breaker_and_risk_sizing(self):
+        from twradar.backtest import portfolio
+        days = [f"2026{1 + i // 28:02d}{1 + i % 28:02d}" for i in range(60)]
+        # A 第 25 天買進後跌 40%（組合回落）；B 第 40 天有訊號，熔斷時不該買
+        a = [(d, 100 if i < 26 else 60, 0.01) for i, d in enumerate(days)]
+        b = [(d, 50, 0.01) for d in days]
+        h = self._hist({"A": a, "B": b})
+        trades = [{"code": "A", "entry": days[25], "exit": days[59], "reason": "期末未平倉", "score": 1},
+                  {"code": "B", "entry": days[40], "exit": days[59], "reason": "期末未平倉", "score": 1}]
+        on = portfolio(trades, h, days, days[30], 2, 0, 0, rank=True, breaker=True)
+        off = portfolio(trades, h, days, days[30], 2, 0, 0, rank=True)
+        self.assertEqual(off["taken"], 2)
+        self.assertEqual(on["taken"], 1)
+        self.assertEqual(on["haltedSkips"], 1)
+        self.assertGreater(on["haltDays"], 0)
+        # 風險部位：真實波幅 2% → 停損距離 4% → 每筆 0.8%／4%＝20% 資產（低於 1.5 × 50%）
+        r = portfolio(trades[:1], h, days, days[30], 2, 0, 0, rank=True, sizing="risk")
+        e = portfolio(trades[:1], h, days, days[30], 2, 0, 0, rank=True)
+        self.assertAlmostEqual(r["total"], -0.4 * 20, places=1)
+        self.assertAlmostEqual(e["total"], -0.4 * 50, places=1)
 
 
 class TickflowTests(unittest.TestCase):

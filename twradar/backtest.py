@@ -395,11 +395,37 @@ def _curve_stats(curve: list[tuple[str, float]], split: str) -> dict:
             "out": round((v1 / before[-1] - 1) * 100, 2) if before and at is not None else None}
 
 
+RISK_PCT = 0.8          # 風險部位：每筆停損時最多虧總資產的 %
+RISK_STOP = (3.0, 10.0)  # 停損距離（%）＝ 2 × 近 20 日平均真實波幅，限制在 3%～10%（10% 是規則的虧損停損）
+RISK_CAP = 1.5          # 單筆最多「總資產 ÷ 份數」的 1.5 倍
+BREAKER = (15.0, 10.0)  # 熔斷：組合從高點回落 ≥ 15% 停止新的上車，回到 −10% 以內才恢復
+
+
+def stop_distance(hist: History, code: str, d: str, n: int = 20) -> float | None:
+    """d 之前（不含 d）近 n 日的平均真實波幅 ×2，換成 %（還原價）；限制在 RISK_STOP 之間。"""
+    qd = hist.qd.get(code) or []
+    i = bisect.bisect_left(qd, d)
+    if i < n + 1:
+        return None
+    a = hist.adj[code]
+    trs = []
+    for k in range(i - n, i):
+        b, pb = a.get(qd[k]) or {}, a.get(qd[k - 1]) or {}
+        h, lo, pc = b.get("high"), b.get("low"), pb.get("close")
+        if h and lo and pc:
+            trs.append(max(h - lo, abs(h - pc), abs(lo - pc)) / pc * 100)
+    if len(trs) < n * 0.8:
+        return None
+    return min(max(2 * sum(trs) / len(trs), RISK_STOP[0]), RISK_STOP[1])
+
+
 def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, slots: int, fee: float, tax: float,
-              rank: bool = False) -> dict:
+              rank: bool = False, sizing: str = "equal", breaker: bool = False) -> dict:
     """把交易放進一個真實的投資組合：資金分成 slots 份，訊號來時有空位才買（同一天多檔時依代號順序），
     每次買進用「當時總資產 ÷ slots」；開盤成交、逐日以收盤計價，沒用到的錢放現金（不計利息）。
-    簡化：不含加碼與減碼（每筆一次買進、一次賣出）。"""
+    簡化：不含加碼與減碼（每筆一次買進、一次賣出）。
+    sizing="risk"：每筆金額＝總資產 × RISK_PCT% ÷ 停損距離（波動大的買少、波動小的買多），上限 RISK_CAP 份。
+    breaker=True：組合從高點回落達 BREAKER[0]% 時不再上車，回到 BREAKER[1]% 以內才恢復（已持有的照規則出場）。"""
     by_in: dict[str, list] = {}
     by_out: dict[str, list] = {}
     key = (lambda t: (t["entry"], -(t.get("score") if t.get("score") is not None else -1e9), t["code"])) if rank \
@@ -410,6 +436,7 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
             by_out.setdefault(t["exit"], []).append(k)
     cash, pos, last = 1.0, {}, {}
     curve, taken, skipped, expo = [], 0, 0, []
+    peak, halted, halt_days, halted_skips = 1.0, False, 0, 0
 
     def px(code, d, key):
         b = hist.adj.get(code, {}).get(d)
@@ -424,6 +451,9 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
                 p = px(code, d, "open")
                 cash += sh * p * (1 - fee - tax) if p else 0
         for k, t in by_in.get(d, []):
+            if halted:
+                halted_skips += 1
+                continue
             if len(pos) >= slots:
                 skipped += 1
                 continue
@@ -432,6 +462,9 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
                 continue
             eq = cash + sum(sh * (last.get(c) or 0) for c, sh in pos.values())
             alloc = min(cash, eq / slots)
+            if sizing == "risk":
+                sd = stop_distance(hist, t["code"], d)
+                alloc = min(cash, eq * RISK_PCT / sd if sd else eq / slots, eq / slots * RISK_CAP)
             if alloc <= 0:
                 continue
             pos[k] = (t["code"], alloc / (p * (1 + fee)))
@@ -440,9 +473,15 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
         held = sum(sh * (px(c, d, "close") or 0) for c, sh in pos.values())
         curve.append((d, cash + held))
         expo.append(held / (cash + held) if cash + held else 0)
+        if breaker:     # 收盤判定，隔天開盤生效
+            v = cash + held
+            peak = max(peak, v)
+            dd = (v / peak - 1) * 100
+            halted = dd <= -BREAKER[0] or (halted and dd <= -BREAKER[1])
+            halt_days += halted
     out = _curve_stats(curve, split)
     out.update(slots=slots, taken=taken, skipped=skipped, exposure=round(sum(expo) / len(expo) * 100, 1) if expo else None,
-               curve=_sample(curve), full=curve)
+               curve=_sample(curve), full=curve, sizing=sizing, breaker=breaker, haltDays=halt_days, haltedSkips=halted_skips)
     return out
 
 
@@ -677,6 +716,14 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
         # 報酬拆解：扣掉跟著 0050 動的部分（β）之後，還剩多少 α（見 alpha.py）
         res["alpha"] = {k: decompose(pf[k]["full"], bench0050, cfg.split, extra={"股票池等權": eqw})
                         for k in ("10排序", "20排序", "30排序") if k in pf}
+        if vi == 0:   # 部位大小與熔斷（只算目前設定）
+            for n in (20, 30):
+                pf[f"{n}排序·風險部位"] = portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True, sizing="risk")
+                pf[f"{n}排序·熔斷"] = portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True, breaker=True)
+                pf[f"{n}排序·風險＋熔斷"] = portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True,
+                                                   sizing="risk", breaker=True)
+            res["alpha"].update({k: decompose(pf[k]["full"], bench0050, cfg.split, extra={"股票池等權": eqw})
+                                 for k in pf if "·" in k})
         if vi == 0:
             full0 = {k: v.pop("full") for k, v in pf.items()}
             res["portfolio"] = pf

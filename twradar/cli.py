@@ -540,6 +540,19 @@ def run_alpha(cfg, args) -> int:
             print()
     if not found:
         print("這份結果沒有報酬拆解（是舊版回溯）：請重跑一次 backtest")
+    pf = r["results"][0].get("portfolio") or {}
+    rows = [k for k in pf if k in ("20排序", "30排序") or "·" in k]
+    if any("·" in k for k in rows):
+        al = r["results"][0].get("alpha") or {}
+        print("── 部位大小與熔斷（目前設定）──")
+        print("風險部位＝每筆停損最多虧總資產 0.8%（停損距離＝2×近 20 日真實波幅，3%～10%）；熔斷＝回落 15% 停止上車、回到 10% 內恢復")
+        print(f"{'':<16}{'總報酬%':>9}{'年化%':>8}{'最大回落%':>10}{'持股比例%':>10}{'熔斷天數':>9}{'外：兩因子 α':>13}{'t':>6}")
+        for k in sorted(rows, key=lambda k: (k[:2], k)):
+            x = pf[k]
+            m = ((al.get(k) or {}).get("樣本外") or {}).get("multi") or {}
+            print(f"{k:<16}{x.get('total', 0):>+9.2f}{x.get('cagr', 0):>+8.2f}{x.get('maxDD', 0):>10.2f}"
+                  f"{x.get('exposure') or 0:>10.1f}{x.get('haltDays') or 0:>9}"
+                  f"{m.get('alphaAnnPct') if m else '—':>13}{m.get('tAlpha') if m else '—':>6}")
     return 0
 
 

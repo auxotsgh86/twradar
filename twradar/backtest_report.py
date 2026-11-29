@@ -234,7 +234,9 @@ def _bench_section(res: dict) -> str:
                 f"<td class='num {_cls(x.get('in'))}'>{_num(x.get('in'), 1, sign=True, pct=True)}</td>"
                 f"<td class='num {_cls(x.get('out'))}'>{_num(x.get('out'), 1, sign=True, pct=True)}</td><td class='num'>{extra}</td></tr>")
     def nm(n):
-        return f"照訊號：資金分 {n.replace('排序', '')} 份" + ("，挑法人買超最強" if "排序" in n else "，依代號順序")
+        n, _, how = n.partition("·")
+        return (f"照訊號：資金分 {n.replace('排序', '')} 份" + ("，挑法人買超最強" if "排序" in n else "，依代號順序")
+                + {"風險部位": "，依波動決定部位", "熔斷": "，回落 15% 熔斷", "風險＋熔斷": "，依波動決定部位＋熔斷"}.get(how, ""))
     sec = lambda t: f"<tr><th colspan=7 style='background:#fafbfc'>{t}</th></tr>"  # noqa: E731
     rows = sec("對照：什麼都不做")
     rows += "".join(row(k, v, "100%") for k, v in bm.items())
