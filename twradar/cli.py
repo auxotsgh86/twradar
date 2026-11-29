@@ -506,6 +506,43 @@ def run_tick_coverage(cfg, args) -> int:
     return 0
 
 
+def run_alpha(cfg, args) -> int:
+    """報酬拆解：最近一次回溯（或指定的 result.json）各組的 α／β；--paper 改看實盤追蹤。"""
+    import json
+    from . import alpha
+    if args.paper:
+        db, _ = open_all(cfg)
+        for b in (10, 20, 30):
+            nav = db.q("SELECT date, equity, bench FROM paper_nav WHERE book=? ORDER BY date", (b,))
+            if not nav:
+                continue
+            d = alpha.decompose([(r["date"], r["equity"]) for r in nav], [(r["date"], r["bench"]) for r in nav if r["bench"]])
+            print("\n".join(alpha.render(f"實盤追蹤 {b} 份（{nav[0]['date']}～{nav[-1]['date']}）", d)))
+        return 0
+    path = args.result
+    if not path:
+        root = home_dir() / "backtest"
+        runs = sorted(root.glob("*/result.json")) if root.exists() else []
+        if not runs:
+            print("找不到回溯結果：先跑 backtest，或用 --result 指定 result.json")
+            return 1
+        path = runs[-1]
+    r = json.loads(open(path, encoding="utf-8").read())
+    print(f"回溯 {r['config']['start']}～{r['config']['end']}，樣本外從 {r['config']['split']} 起（{path}）")
+    print("α＝扣掉跟著 0050 動的部分後，每年多賺的 %；t 值 |t|≥2 才算有證據；β 對等＝用同樣 β 持有 0050（其餘現金）的報酬\n")
+    found = False
+    for x in r["results"]:
+        for k, d in (x.get("alpha") or {}).items():
+            if args.slots and k != args.slots:
+                continue
+            found = True
+            print("\n".join(alpha.render(f"{x['name']}｜{k}", d)))
+            print()
+    if not found:
+        print("這份結果沒有報酬拆解（是舊版回溯）：請重跑一次 backtest")
+    return 0
+
+
 def run_pivot(cfg, args) -> int:
     from . import pivot
     from .dates import norm_date
@@ -638,6 +675,10 @@ def main(argv=None) -> None:
     tc = sub.add_parser("tick-coverage", help="永豐逐筆彙總的補抓進度")
     tc.add_argument("--start", default="20241001")
     tc.add_argument("--universe", default="watchlist,大型")
+    al_ = sub.add_parser("alpha-study", help="報酬拆解：策略相對 0050 的 α（真本事）與 β（跟著大盤）")
+    al_.add_argument("--result", help="result.json 路徑（預設：最近一次回溯）")
+    al_.add_argument("--slots", help="只看某一種份數，例如 30排序")
+    al_.add_argument("--paper", action="store_true", help="改看實盤追蹤")
     pv = sub.add_parser("pivot-study", help="平點研究：W 天斜率由跌（漲）轉平之後的報酬（不影響規則）")
     pv.add_argument("--start")
     pv.add_argument("--end")
@@ -728,6 +769,8 @@ def main(argv=None) -> None:
         sys.exit(run_tick_coverage(cfg, args))
     elif args.cmd == "tick-history":
         sys.exit(run_tick_history(cfg, args))
+    elif args.cmd == "alpha-study":
+        sys.exit(run_alpha(cfg, args))
     elif args.cmd == "pivot-study":
         sys.exit(run_pivot(cfg, args))
     elif args.cmd == "paper":

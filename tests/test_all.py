@@ -1945,6 +1945,45 @@ def _tdcc_table(people17=1000, whale_pct=50.0, new_format=True):
     return rows
 
 
+class AlphaTests(unittest.TestCase):
+    """報酬拆解：已知 α、β 的合成資料要能還原；純 β 組合的 α≈0。"""
+
+    def _series(self, n=500, beta=0.6, alpha_daily=0.0004, noise=0.003, seed=3):
+        import random
+        rnd = random.Random(seed)
+        days = [f"D{i:04d}" for i in range(n)]
+        xb = [rnd.gauss(0.0005, 0.012) for _ in range(n)]
+        b, s = [(days[0], 1.0)], [(days[0], 1.0)]
+        for i in range(1, n):
+            b.append((days[i], b[-1][1] * (1 + xb[i])))
+            s.append((days[i], s[-1][1] * (1 + alpha_daily + beta * xb[i] + rnd.gauss(0, noise))))
+        return s, b, days
+
+    def test_recovers_alpha_beta(self):
+        from twradar.alpha import decompose, render
+        s, b, days = self._series()
+        d = decompose(s, b, split=days[330])
+        self.assertAlmostEqual(d["全期"]["beta"], 0.6, delta=0.03)
+        self.assertAlmostEqual(d["全期"]["alphaAnnPct"], 0.0004 * 252 * 100, delta=4)
+        self.assertGreater(d["全期"]["tAlpha"], 2)
+        self.assertIn("樣本外", d)
+        self.assertIn("滾動", d)
+        self.assertTrue(any("β" in line for line in render("x", d)))
+
+    def test_pure_beta_has_no_alpha(self):
+        from twradar.alpha import decompose
+        s, b, _ = self._series(alpha_daily=0.0, noise=0.0)
+        d = decompose(s, b)["全期"]
+        self.assertAlmostEqual(d["beta"], 0.6, places=3)
+        self.assertAlmostEqual(d["alphaAnnPct"], 0.0, delta=0.05)
+        self.assertAlmostEqual(d["betaMatchedPct"], d["totalPct"], delta=0.5)
+
+    def test_short_series(self):
+        from twradar.alpha import decompose
+        s, b, _ = self._series(n=10)
+        self.assertNotIn("beta", decompose(s, b)["全期"])
+
+
 class TickflowTests(unittest.TestCase):
     """永豐逐筆成交：彙總、收集（跳過已有、流量用完就停、限速）、不下單。"""
 

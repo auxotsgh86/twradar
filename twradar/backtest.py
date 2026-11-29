@@ -630,6 +630,12 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
 
     rec_cache: dict = {}
     results = []
+    from .alpha import decompose
+    _h0 = History(db, ["0050"], dates[-1])
+    bench0050 = [(d, _h0.adj["0050"][d]["close"]) for d in dates if (_h0.adj.get("0050") or {}).get(d)
+                 and _h0.adj["0050"][d].get("close")]
+    if len(bench0050) < 20:     # 沒有 0050（測試資料）就用加權指數
+        bench0050 = [(d, hist.taiex[d]) for d in dates if hist.taiex.get(d)]
     for vi, (name, over) in enumerate(cfg.variants):
         S, pover = apply_variant(settings, over)
         P = {**P0, **pover}
@@ -648,6 +654,8 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
         fee_, tax_ = P.get("feePct", 0.1425) / 100, P.get("taxPct", 0.3) / 100
         pf = {str(n): portfolio(trades, hist, dates, cfg.split, n, fee_, tax_) for n in SLOTS}
         pf.update({f"{n}排序": portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True) for n in RANKED})
+        # 報酬拆解：扣掉跟著 0050 動的部分（β）之後，還剩多少 α（見 alpha.py）
+        res["alpha"] = {k: decompose(pf[k]["full"], bench0050, cfg.split) for k in ("10排序", "20排序", "30排序") if k in pf}
         if vi == 0:
             full0 = {k: v.pop("full") for k, v in pf.items()}
             res["portfolio"] = pf
