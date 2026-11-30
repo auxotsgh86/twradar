@@ -2938,6 +2938,253 @@ class BugfixRegressionTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_breaker_deadlock_recovery(self):
+        """回溯熔斷：觸發熔斷 → 全部出清變成現金 → 影子資金曲線回到其高點 −10% 以內後確實恢復上車。"""
+        from types import SimpleNamespace
+        from twradar.backtest import portfolio
+        days = [f"2026{1 + i // 28:02d}{1 + i % 28:02d}" for i in range(60)]
+        a = {d: {"open": 100 if i < 11 else 60, "high": 101 if i < 11 else 61,
+                 "low": 99 if i < 11 else 59, "close": 100 if i < 11 else 60} for i, d in enumerate(days)}
+        # C 於 days[16] 買進：若漲 50%，影子帳（2 份：0.4 投入 C → 0.6，加現金 0.4 → 1.0）回到高點 −0% > −10%
+        c_up = {d: {"open": 50 if i < 20 else 75, "high": 51 if i < 20 else 76,
+                    "low": 49 if i < 20 else 74, "close": 50 if i < 20 else 75} for i, d in enumerate(days)}
+        c_flat = {d: {"open": 50, "high": 51, "low": 49, "close": 50} for d in days}
+        b = {d: {"open": 50, "high": 51, "low": 49, "close": 50} for d in days}
+        trades = [
+            {"code": "A", "entry": days[10], "exit": days[13], "reason": "停損", "score": 10},
+            {"code": "C", "entry": days[16], "exit": days[22], "reason": "獲利出場", "score": 10},
+            {"code": "B", "entry": days[25], "exit": days[59], "reason": "期末未平倉", "score": 10},
+        ]
+        # 1. 影子曲線因 C 大漲回到 −10% 以內 → 真實帳（全現金 0.8）於 days[20] 解除熔斷，days[25] 的 B 恢復上車
+        h_rec = SimpleNamespace(adj={"A": a, "B": b, "C": c_up}, qd={k: days for k in ("A", "B", "C")})
+        res = portfolio(trades, h_rec, days, days[24], 2, 0, 0, rank=True, breaker=True)
+        self.assertEqual(res["taken"], 2)          # A + 恢復後的 B
+        self.assertEqual(res["haltedSkips"], 1)    # 熔斷期間跳過 C
+        self.assertGreater(res["haltDays"], 0)
+        # 2. 影子曲線沒漲回 −10% 以內（C 平盤，影子停在 0.80 = −20%）→ 維持熔斷，B 繼續跳過
+        h_stay = SimpleNamespace(adj={"A": a, "B": b, "C": c_flat}, qd={k: days for k in ("A", "B", "C")})
+        res_stay = portfolio(trades, h_stay, days, days[24], 2, 0, 0, rank=True, breaker=True)
+        self.assertEqual(res_stay["taken"], 1)
+        self.assertEqual(res_stay["haltedSkips"], 2)
+
+    def test_paper_breaker_shadow_recovery(self):
+        """實盤追蹤熔斷端到端：觸發熔斷 → 全部出清變成現金 → 影子曲線回到高點 −10% 以內 → 確實恢復上車成交。"""
+        import copy
+        from twradar import paper
+        days = weekdays(35, "20261120")
+        _, db, st = setup_env({}, codes=("2330", "2454", "2317"))
+        S = copy.deepcopy(st.get())
+        S["watchlist"] = [{"code": cd} for cd in ("2330", "2454", "2317")]
+        # 簡化規則：收盤 > 開盤即上車、跌破 −10% 硬停損出場，聚焦驗證熔斷 → 出清 → 影子恢復 → 恢復上車
+        S["playbooks"] = {
+            "entry": [{"light": "add", "label": "上車", "when": "redVolK"}],
+            "hold": [{"light": "exit", "label": "停損", "confirm": 1, "when": "stopLoss"},
+                     {"light": "keep", "label": "續抱", "default": True}],
+        }
+        for p in S["params"]:
+            if p["id"] in ("feePct", "taxPct"):
+                p["value"] = 0.0
+            elif p["id"] == "volRatio":
+                p["value"] = 0.5
+        # 2 份帳（books=(2,)）：
+        # - d0 = days[-7]：預置持有 2330（alloc=0.5, entry=100, cash=0.5），d1 2330 跌到 60（組合 0.8 = −20%）→ 觸發熔斷並下賣單
+        # - d2 = days[-5]：2330 開盤 60 賣出（真實帳全現金 0.80, npos=0）；同日 2454 收紅出訊號 → 真實帳熔斷不買，影子帳下買單
+        # - d3 = days[-4]：影子帳開盤 100 買進 2454（投入 0.40）；2454 收 135（+35% → 影子淨值 0.4 + 0.54 = 0.94，距高點 −6% > −10%）→ 真實帳解除熔斷並重設高點 0.80
+        # - d4 = days[-3]：2317 收紅出訊號 → 真實帳已恢復，下 2317 買單
+        # - d5 = days[-2]：2317 開盤 50 成交買進（真實帳確實恢復上車！）
+        d0, d1, d2, d3, d4, d5 = days[-7], days[-6], days[-5], days[-4], days[-3], days[-2]
+        qrows = []
+        prev_c = {"2330": 100.0, "2454": 100.0, "2317": 50.0}
+        for d in days:
+            # 2330：d0 前 100，d1 起跌至 60（不收紅；帶正確 change 以免被還原為除權息）
+            p1 = 100.0 if d <= d0 else 60.0
+            qrows.append((d, "2330", "台積電", "TWSE", p1, p1, p1, p1, p1 - prev_c["2330"], 1000000, 100000000, "test"))
+            prev_c["2330"] = p1
+            # 2454：d2 收紅（98→100）出訊號，d3 開 100 收 135 大漲拉回影子曲線
+            if d == d2:
+                o2, c2 = 98.0, 100.0
+            elif d == d3:
+                o2, c2 = 100.0, 135.0
+            elif d > d3:
+                o2, c2 = 135.0, 135.0
+            else:
+                o2, c2 = 100.0, 100.0
+            qrows.append((d, "2454", "聯發科", "TWSE", o2, max(o2, c2), min(o2, c2), c2, c2 - prev_c["2454"], 1000000, 100000000, "test"))
+            prev_c["2454"] = c2
+            # 2317：d4 收紅（48→50）出訊號，d5 開 50 讓恢復後的真實帳買進
+            o3, c3 = (48.0, 50.0) if d == d4 else (50.0, 50.0)
+            qrows.append((d, "2317", "鴻海", "TWSE", o3, max(o3, c3), min(o3, c3), c3, c3 - prev_c["2317"], 1000000, 100000000, "test"))
+            prev_c["2317"] = c3
+        with db.tx() as c:
+            c.executemany("INSERT INTO market(date,taiex) VALUES(?,?)", [(d, 20000) for d in days])
+            c.executemany("INSERT INTO quotes(date,code,name,market,open,high,low,close,change,volume,value,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", qrows)
+            c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(2,?,1.0,0.5,1,1.0,'t',0,0,1.0)", (d0,))
+            c.execute("INSERT INTO paper_pos(book,code,entry_date,entry_px,alloc,score,rule,why,sig_date) "
+                      "VALUES(2,'2330',?,100.0,0.5,10.0,'上車','',?)", (d0, days[-8]))
+        # d1：2330 大跌觸發熔斷並產生賣單
+        paper.step(db, S, d1, books=(2,))
+        self.assertEqual(db.one("SELECT halted FROM paper_nav WHERE book=2 AND date=?", (d1,))["halted"], 1)
+        # d2：2330 賣出後真實帳全現金、維持熔斷，不買 2454；影子帳買單排入 2454
+        paper.step(db, S, d2, books=(2,))
+        n2 = db.one("SELECT * FROM paper_nav WHERE book=2 AND date=?", (d2,))
+        self.assertEqual(n2["npos"], 0)
+        self.assertAlmostEqual(n2["cash"], 0.8, places=6)
+        self.assertEqual(n2["halted"], 1)
+        self.assertIsNone(db.one("SELECT 1 AS x FROM paper_order WHERE book=2 AND code='2454' AND side='buy'"))
+        self.assertIsNotNone(db.one("SELECT 1 AS x FROM paper_shadow_order WHERE book=2 AND code='2454' AND side='buy'"))
+        # d3：影子帳買進 2454 並大漲回高點 −6% → 真實帳雖仍為全現金 0.80，仍自動解除熔斷並重設 peak=0.80
+        paper.step(db, S, d3, books=(2,))
+        n3 = db.one("SELECT * FROM paper_nav WHERE book=2 AND date=?", (d3,))
+        self.assertEqual(n3["npos"], 0)
+        self.assertEqual(n3["halted"], 0)
+        self.assertAlmostEqual(n3["peak"], 0.8, places=6)
+        # d4→d5：2317 出訊號，真實帳確實恢復上車買進 2317
+        paper.step(db, S, d5, books=(2,))
+        bought = db.one("SELECT * FROM paper_log WHERE book=2 AND code='2317' AND side='買進' AND date=?", (d5,))
+        self.assertIsNotNone(bought)
+        s = paper.summary(db, books=(2,), S=S)["books"][0]
+        self.assertFalse(s["halted"])
+        self.assertIsNotNone(s["shadowDdPct"])
+
+    def test_paper_disposal_excluded_and_backups(self):
+        """次日處置股應直接自買單與候補剔除，由後續非處置股依分數遞補並保留前 3 檔候補；注意股僅加警示不剔除。"""
+        import copy
+        from twradar import paper
+        days = weekdays(20, "20261112")
+        d0, d1 = days[-2], days[-1]
+        codes = ("2330", "2454", "2317", "2308", "2382", "3008")
+        _, db, st = setup_env({}, codes=codes)
+        S = copy.deepcopy(st.get())
+        S["watchlist"] = [{"code": cd} for cd in codes]
+        S["playbooks"] = {
+            "entry": [{"light": "add", "label": "上車", "when": "redVolK"}],
+            "hold": [{"light": "keep", "label": "續抱", "default": True}],
+        }
+        for p in S["params"]:
+            if p["id"] == "volRatio":
+                p["value"] = 0.5
+        qrows, irows = [], []
+        # 法人 5 日買超分數由高到低：2330(60) > 2454(50) > 2317(40) > 2308(30) > 2382(20) > 3008(10)
+        scores = {"2330": 600000, "2454": 500000, "2317": 400000, "2308": 300000, "2382": 200000, "3008": 100000}
+        for d in days:
+            for cd in codes:
+                o, cpx = (98.0, 100.0) if d == d1 else (100.0, 100.0)
+                qrows.append((d, cd, f"股{cd}", "TWSE", o, cpx, o, cpx, 0.0, 1000000, 100000000, "test"))
+                irows.append((d, cd, scores[cd], 0, 0, "test"))
+        with db.tx() as c:
+            c.executemany("INSERT INTO market(date,taiex) VALUES(?,?)", [(d, 20000) for d in days])
+            c.executemany("INSERT INTO quotes(date,code,name,market,open,high,low,close,change,volume,value,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", qrows)
+            c.executemany("INSERT INTO inst(date,code,foreign_net,trust_net,dealer_net,src) VALUES(?,?,?,?,?,?)", irows)
+            # 1 份帳（book=1）：只有 1 個買進名額；2330 當日公告明日起處置、2454 為注意股
+            c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(1,?,1.0,1.0,0,1.0,'t',0,0,1.0)", (d0,))
+        nwd = paper._next_weekday(d1)
+        db.put_alerts([
+            {"date": d1, "code": "2330", "name": "股2330", "market": "TWSE", "kind": "處置",
+             "start": nwd, "end": "20261130", "count": 1, "measure": "每五分鐘撮合", "reason": "連續注意", "src": "test"},
+            {"date": d1, "code": "2454", "name": "股2454", "market": "TWSE", "kind": "注意",
+             "start": d1, "end": d1, "count": 1, "measure": "", "reason": "週轉率過高", "src": "test"},
+        ])
+        paper.step(db, S, d1, books=(1,))
+        s = paper.summary(db, books=(1,), S=S)["books"][0]
+        # 2330 因明日處置被剔除 → 2454（注意股不剔除，附注意警示）遞補成買單；候補為接下來前 3 檔：2317, 2308, 2382
+        self.assertEqual([o["code"] for o in s["orders"]], ["2454"])
+        self.assertEqual(s["orders"][0]["alert"]["notices10"], 1)
+        self.assertEqual([b["code"] for b in s["backups"]], ["2317", "2308", "2382"])
+        self.assertEqual([e["code"] for e in s["excluded"]], ["2330"])
+        self.assertIsNotNone(s["excluded"][0]["alert"]["disposal"])
+
+    def test_buy_fee_not_double_counted(self):
+        """實盤追蹤與回溯模擬傳入持有成本時不可重複計算買進手續費（避免提早觸發硬停損）。"""
+        import copy
+        from twradar import paper
+        from twradar.backtest import BTConfig, History, simulate
+        days = weekdays(25, "20261120")
+        _, db, st = setup_env({}, codes=("2330",))
+        S = copy.deepcopy(st.get())
+        # 設定 feePct=2%、taxPct=0%：買 100 跌到 94 時，真實淨報酬 = 94*0.98/(100*1.02)-1 = -9.69%（不該停損）；
+        # 若重複扣買進手續費會變成 -11.46% 而誤觸 -10% 硬停損。
+        for p in S["params"]:
+            if p["id"] == "feePct":
+                p["value"] = 2.0
+            elif p["id"] == "taxPct":
+                p["value"] = 0.0
+        # 讓收盤保持在月線之上（避免觸發月線停損），只測硬停損邊界：前 23 天 90、進場日開盤 100 收 94、隔日收 94
+        qrows = []
+        for i, d in enumerate(days):
+            if i < len(days) - 2:
+                o = cpx = 90.0
+            elif i == len(days) - 2:
+                o, cpx = 100.0, 94.0
+            else:
+                o = cpx = 94.0
+            qrows.append((d, "2330", "台積電", "TWSE", o, max(o, cpx), min(o, cpx), cpx, 0.0, 1000000, 100000000, "test"))
+        with db.tx() as c:
+            c.executemany("INSERT INTO market(date,taiex) VALUES(?,?)", [(d, 20000 + i * 10) for i, d in enumerate(days)])
+            c.executemany("INSERT INTO quotes(date,code,name,market,open,high,low,close,change,volume,value,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", qrows)
+            c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(10,?,1.0,0.9,1,1.0,'t',0,0,1.0)", (days[-2],))
+            c.execute("INSERT INTO paper_pos(book,code,entry_date,entry_px,alloc,score,rule,why,sig_date) "
+                      "VALUES(10,'2330',?,100.0,0.1,10.0,'上車','',?)", (days[-2], days[-3]))
+        paper.step(db, S, days[-1], books=(10,))
+        self.assertIsNone(db.one("SELECT 1 AS x FROM paper_order WHERE book=10 AND code='2330' AND side='sell'"),
+                          "真實淨虧損 -9.69% 不應因買進手續費被重複計算而觸發 -10% 停損")
+        # 同樣驗證 backtest.simulate：單純停損規則下，94 元不應出場，93 元（-10.65%）才應出場
+        P = {**DEFAULT_RULES, **{p["id"]: p["value"] for p in S["params"]}}
+        hist = History(db, ["2330"], days[-1], since=days[0])
+        S_only_sl = {**S, "playbooks": {
+            "entry": [{"light": "add", "label": "上車", "when": "notHolding"}],
+            "hold": [{"light": "exit", "label": "停損", "confirm": 1, "when": "stopLoss"},
+                     {"light": "keep", "label": "續抱", "default": True}],
+        }}
+        uni = {days[-3]: {"2330": {"觀察清單"}}}
+        tr = simulate(hist, "2330", days[-3:], uni, P, S_only_sl, BTConfig(days[-3], days[-1], days[-1]),
+                      {}, None, {d: "多頭" for d in days})
+        self.assertEqual(len(tr), 1)
+        self.assertEqual(tr[0]["reason"], "期末未平倉")
+
+    def test_paper_summary_alerts_backups_and_cash_weight(self):
+        """實盤追蹤 summary 應回傳注意／處置標示、候補上車名單，以及依可用現金計算的每筆買單配置權重。"""
+        from twradar import paper
+        _, db, st = setup_env({}, codes=("2330", "2454", "2317"))
+        d = "20261111"
+        with db.tx() as c:
+            c.execute("INSERT INTO market(date,taiex) VALUES(?,?)", (d, 20000))
+            c.executemany(
+                "INSERT INTO quotes(date,code,name,market,open,high,low,close,change,volume,value,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                [(d, "2330", "台積電", "TWSE", 1000.0, 1000.0, 1000.0, 1000.0, 0.0, 1000000, 1000000000, "test"),
+                 (d, "2454", "聯發科", "TWSE", 1200.0, 1200.0, 1200.0, 1200.0, 0.0, 1000000, 1200000000, "test"),
+                 (d, "2317", "鴻海", "TWSE", 200.0, 200.0, 200.0, 200.0, 0.0, 1000000, 200000000, "test")],
+            )
+            # 10 份帳：總資產 1.0，但現金只剩 0.15（第 1 筆買單佔 0.10，第 2 筆買單受現金限制佔 0.05）
+            c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(10,?,1.0,0.15,8,1.0,'t',3,0,1.0)", (d,))
+            c.executemany("INSERT INTO paper_order(book,code,side,sig_date,rule,why,score) VALUES(?,?,?,?,?,?,?)",
+                          [(10, "2330", "buy", d, "上車", "法人買", 20.0),
+                           (10, "2454", "buy", d, "上車", "法人買", 10.0)])
+        db.put_alerts([
+            {"date": d, "code": "2330", "name": "台積電", "market": "TWSE", "kind": "處置",
+             "start": "20261110", "end": "20261120", "count": 1, "measure": "每五分鐘撮合", "reason": "多次注意", "src": "test"},
+            {"date": d, "code": "2317", "name": "鴻海", "market": "TWSE", "kind": "注意",
+             "start": d, "end": d, "count": 1, "measure": "", "reason": "漲幅過大", "src": "test"},
+        ])
+        db.set_setting("paperNames", {"2330": "台積電", "2454": "聯發科", "2317": "鴻海"})
+        db.set_setting("paperBackups", {"10": {"date": d, "rows": [
+            {"code": "2317", "sig_date": d, "rule": "上車", "why": "法人買", "score": 5.0},
+        ]}})
+        s = paper.summary(db, books=(10,), S=st.get())["books"][0]
+        self.assertEqual([o["code"] for o in s["orders"]], ["2330", "2454"])
+        self.assertIsNotNone(s["orders"][0]["alert"]["disposal"])
+        self.assertAlmostEqual(s["orders"][0]["weight"], 0.10, places=6)
+        self.assertAlmostEqual(s["orders"][1]["weight"], 0.05, places=6)
+        self.assertAlmostEqual(s["availCashPct"], 15.0, places=1)
+        self.assertEqual(len(s["backups"]), 1)
+        self.assertEqual(s["backups"][0]["code"], "2317")
+        self.assertEqual(s["backups"][0]["close"], 200.0)
+        self.assertEqual(s["backups"][0]["alert"]["notices10"], 1)
+        self.assertAlmostEqual(s["feePct"], 0.1425, places=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
