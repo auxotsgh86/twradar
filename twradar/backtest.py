@@ -442,7 +442,7 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
         b = hist.adj.get(code, {}).get(d)
         v = b and (b.get(key) or b.get("close"))
         if v:
-            last[code] = b.get("close") or v
+            last[code] = v
         return v or last.get(code)
     for d in dates:
         for k in by_out.get(d, []):

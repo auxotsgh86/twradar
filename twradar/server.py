@@ -31,7 +31,14 @@ from .jobs import STATUS_TEXT, Crawler, Scheduler, Worker, prev_weekday, today
 
 log = logging.getLogger("twradar.server")
 ADMIN_ONLY = ("settings", "export")  # 這些路徑連讀取都需要管理者
+MAX_BODY = 2 * 1024 * 1024           # 單一請求 JSON 上限（2 MB）
 WEB = Path(__file__).parent / "web"
+
+
+class _HttpError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
 CSV_COLS = ["code", "name", "market", "light", "lightLabel", "close", "chgPct", "vol", "vol5", "ma20", "ma60",
             "prevHigh", "foreign", "trust", "dealer", "foreignStreak", "trustStreak", "foreign5d", "trust5d",
@@ -532,11 +539,22 @@ def make_handler(app: App):
                       {"Content-Disposition": f'attachment; filename="{filename}"'})
 
         def body(self) -> dict:
-            n = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return {}
+            try:
+                n = int(raw_len)
+            except ValueError:
+                raise _HttpError(400, "Content-Length 格式錯誤")
+            if n < 0:
+                raise _HttpError(400, "Content-Length 格式錯誤")
+            if n > MAX_BODY:
+                raise _HttpError(413, f"請求內容超過上限（{MAX_BODY // (1024 * 1024)} MB）")
             if not n:
                 return {}
             try:
-                return json.loads(self.rfile.read(n).decode("utf-8"))
+                val = json.loads(self.rfile.read(n).decode("utf-8"))
+                return val if isinstance(val, dict) else {}
             except Exception:
                 return {}
 
@@ -595,7 +613,7 @@ def make_handler(app: App):
                     return self.err(403, "這個動作需要管理者權限（請用管理密碼登入，或使用管理 token）")
                 self.who = who
                 return self.api(method, p, qs)
-            except AuthError as e:
+            except (_HttpError, AuthError) as e:
                 return self.err(e.status, str(e))
             except SettingsError as e:
                 return self.json({"error": "設定不合法：" + str(e), "status": 400, "errors": e.errors}, 400)
@@ -764,7 +782,10 @@ def make_handler(app: App):
 
             if head == "stocks" and len(parts) >= 3 and parts[2] == "history" and method == "GET":
                 code = parts[1].upper()
-                days = max(5, min(400, int((qs.get("days") or ["120"])[0])))
+                try:
+                    days = max(5, min(400, int((qs.get("days") or ["120"])[0])))
+                except ValueError:
+                    return self.err(400, "days 必須是數字")
                 rows = app.history(code, days)
                 if fmt == "csv":
                     return self.csv_out(rows, list(rows[0].keys()) if rows else ["date"], f"twradar-{code}-history.csv")
@@ -853,13 +874,24 @@ def make_handler(app: App):
                 return self.json({"ok": True, "date": iso(d), "summary": run_analysis(app.db, d, app.settings)})
 
             if head == "backfill" and method == "POST":
-                days = int(self.body().get("days") or app.cfg.backfill_days)
+                raw_days = self.body().get("days")
+                if isinstance(raw_days, bool):
+                    return self.err(400, "days 必須是數字")
+                try:
+                    days = int(raw_days or app.cfg.backfill_days)
+                except (ValueError, TypeError):
+                    return self.err(400, "days 必須是數字")
+                if days < 1:
+                    return self.err(400, "days 必須是正整數")
                 # 標籤含天數：正在補 100 天時再要求補 560 天，會排在後面而不是被忽略
                 return self.json({"ok": True, "days": days,
                                   "queued": app.worker.submit(f"補抓歷史資料（{days} 天）", lambda: app.crawler.backfill(days))})
 
             if head == "events" and method == "GET":
-                lim = max(1, min(500, int((qs.get("limit") or ["100"])[0])))
+                try:
+                    lim = max(1, min(500, int((qs.get("limit") or ["100"])[0])))
+                except ValueError:
+                    return self.err(400, "limit 必須是數字")
                 return self.json([dict(r) for r in app.db.q("SELECT * FROM events ORDER BY id DESC LIMIT ?", (lim,))])
 
             if head == "export" and len(parts) > 1 and parts[1] == "sqlite" and method == "GET":

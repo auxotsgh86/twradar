@@ -2800,6 +2800,145 @@ class TdccHistoryTests(unittest.TestCase):
         h = _holders([weeks[0], mk("20261009", 50, 2000)], {"whaleLots": 1000}, {"whaleLots": 1000}, None)   # 中間缺週：不算
         self.assertEqual((h["whaleUpWeeks"], h["holdersDownWeeks"]), (0, 0))
 
+
+class BugfixRegressionTests(unittest.TestCase):
+    """針對重試、除權息未實現報酬、同日開盤估價與 API 參數驗證的回歸測試。"""
+
+    def test_fetcher_get_retry_preserves_method_after_bad_gzip(self):
+        """GET 遇到損壞 gzip 重試時，不可把錯誤回應內容當成 POST body 重送。"""
+        from unittest.mock import patch
+        methods = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                methods.append("GET")
+                if len(methods) == 1:
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.end_headers()
+                    self.wfile.write(b"not-a-valid-gzip")
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+            def do_POST(self):
+                methods.append("POST")
+                self.send_response(405)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/data"
+            with patch("twradar.net.time.sleep"):
+                out = Fetcher(0, "test").get(url, retries=1)
+            self.assertEqual(out, b"ok")
+            self.assertEqual(methods, ["GET", "GET"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_paper_summary_ex_right_ret_pct(self):
+        """實盤追蹤 summary() 持有中個股未實現報酬應依除權息／分割還原價計算。"""
+        from twradar import paper
+        _, db, _ = setup_env({}, codes=("2327",))
+        with db.tx() as c:
+            c.executemany("INSERT INTO market(date,taiex) VALUES(?,?)", [("20261110", 20000), ("20261111", 20000)])
+            c.executemany(
+                "INSERT INTO quotes(date,code,name,market,open,high,low,close,change,volume,value,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                [("20261110", "2327", "國巨", "TWSE", 400.0, 400.0, 400.0, 400.0, 0.0, 1000000, 400000000, "test"),
+                 ("20261111", "2327", "國巨", "TWSE", 100.0, 105.0, 100.0, 105.0, 5.0, 4000000, 420000000, "test")],
+            )
+            c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(10,'20261111',1.005,0.9,1,1,'t',0,0,1.005)")
+            c.execute("INSERT INTO paper_pos(book,code,entry_date,entry_px,alloc,score,rule,why,sig_date) "
+                      "VALUES(10,'2327','20261110',400.0,0.1,10,'上車','','20261109')")
+        s = paper.summary(db, books=(10,))
+        pos = s["books"][0]["positions"][0]
+        self.assertEqual(pos["retPct"], 5.0)
+
+    def test_paper_same_day_buys_use_open_px(self):
+        """實盤追蹤同一天開盤買進多檔時，剛買進部位應以當日開盤價計值（非昨日收盤價）。"""
+        import copy
+        from twradar import paper
+        _, db, st = setup_env({}, codes=("2330", "2454"))
+        S = copy.deepcopy(st.get())
+        for p in S["params"]:
+            if p["id"] in ("feePct", "taxPct"):
+                p["value"] = 0.0
+        with db.tx() as c:
+            c.executemany("INSERT INTO market(date,taiex) VALUES(?,?)", [("20261110", 20000), ("20261111", 20000)])
+            c.executemany(
+                "INSERT INTO quotes(date,code,name,market,open,high,low,close,change,volume,value,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                [("20261110", "2330", "台積電", "TWSE", 100.0, 100.0, 100.0, 100.0, 0.0, 1000000, 100000000, "test"),
+                 ("20261110", "2454", "聯發科", "TWSE", 50.0, 50.0, 50.0, 50.0, 0.0, 1000000, 50000000, "test"),
+                 ("20261111", "2330", "台積電", "TWSE", 110.0, 110.0, 110.0, 110.0, 10.0, 1000000, 110000000, "test"),
+                 ("20261111", "2454", "聯發科", "TWSE", 50.0, 50.0, 50.0, 50.0, 0.0, 1000000, 50000000, "test")],
+            )
+            c.execute("INSERT INTO paper_nav(book,date,equity,cash,npos,bench,version,cands,halted,peak) "
+                      "VALUES(2,'20261110',1.0,1.0,0,1.0,'t',0,0,1.0)")
+            c.executemany("INSERT INTO paper_order(book,code,side,sig_date,rule,why,score) VALUES(?,?,?,?,?,?,?)",
+                          [(2, "2330", "buy", "20261110", "上車", "", 20.0),
+                           (2, "2454", "buy", "20261110", "上車", "", 10.0)])
+        paper.step(db, S, "20261111", books=(2,))
+        allocs = {r["code"]: r["alloc"] for r in db.q("SELECT code, alloc FROM paper_pos WHERE book=2")}
+        self.assertAlmostEqual(allocs["2330"], 0.5, places=6)
+        self.assertAlmostEqual(allocs["2454"], 0.5, places=6)
+
+    def test_portfolio_no_intraday_lookahead_on_same_day_buys(self):
+        """回溯投資組合同一天開盤買進多檔時，不可偷看前一檔當日收盤價來決定後一檔部位大小。"""
+        from twradar.backtest import portfolio
+
+        class H:
+            adj = {
+                "A": {"20260102": {"open": 100, "close": 100}, "20260105": {"open": 100, "close": 200}, "20260106": {"open": 200, "close": 200}},
+                "B": {"20260102": {"open": 100, "close": 100}, "20260105": {"open": 100, "close": 100}, "20260106": {"open": 200, "close": 200}},
+            }
+        tr = [{"code": "A", "entry": "20260105", "exit": "20260106", "reason": "期末未平倉"},
+              {"code": "B", "entry": "20260105", "exit": "20260106", "reason": "期末未平倉"}]
+        p = portfolio(tr, H(), ["20260102", "20260105", "20260106"], "20260106", slots=4, fee=0, tax=0)
+        # 每檔投入 0.25，各翻倍成 0.50，加上剩餘現金 0.50 → 總資產 1.50（+50%）
+        self.assertAlmostEqual(p["total"], 50.0, places=2)
+
+    def test_server_invalid_params_and_body_limits(self):
+        """API 數字參數不合法應回 400；過大請求應回 413；非物件 JSON 不應 500。"""
+        from unittest.mock import patch
+        from twradar.server import App, make_handler
+        cfg, db, st = setup_env({}, codes=("2330",))
+        app = App(cfg, db, st, start_background=False)
+        app.worker.submit = lambda *a, **k: True
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        A = {"Authorization": "Bearer " + cfg.admin_token}
+        R = {"Authorization": "Bearer " + cfg.read_token}
+
+        def call(path, method="GET", raw=None, headers=None):
+            req = urllib.request.Request(base + path, data=raw, method=method,
+                                         headers={"Content-Type": "application/json", **(headers or {})})
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status, json.loads(r.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read() or b"{}")
+        try:
+            self.assertEqual(call("/api/v1/stocks/2330/history?days=abc", headers=R)[0], 400)
+            self.assertEqual(call("/api/v1/events?limit=abc", headers=R)[0], 400)
+            self.assertEqual(call("/api/v1/backfill", "POST", b'{"days":"abc"}', A)[0], 400)
+            self.assertEqual(call("/api/v1/backfill", "POST", b'{"days":true}', A)[0], 400)
+            self.assertEqual(call("/api/v1/backfill", "POST", b'{"days":-3}', A)[0], 400)
+            self.assertEqual(call("/api/v1/backfill", "POST", b'[]', A)[0], 200)
+            with patch("twradar.server.MAX_BODY", 32):
+                self.assertEqual(call("/api/v1/backfill", "POST", b'{"days":' + b"1" * 64 + b"}", A)[0], 413)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

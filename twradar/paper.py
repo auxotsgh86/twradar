@@ -117,6 +117,7 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
             prev_nav = db.one("SELECT * FROM paper_nav WHERE book=? ORDER BY date DESC LIMIT 1", (book,))
             cash = prev_nav["cash"] if prev_nav else 1.0
             # 1. 開盤成交：賣出先
+            open_px: dict[str, float] = {}
             for o in sorted(orders, key=lambda o: (o["side"] != "sell", -(o["score"] if o["score"] is not None else -1e9), o["code"])):
                 raw = (hist.raw.get(o["code"]) or {}).get(d)
                 bar = (hist.adj.get(o["code"]) or {}).get(d)
@@ -140,7 +141,8 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                         logs.append((book, d, o["code"], "未成交", None, 0.0, None, o["rule"],
                                      "停牌或無開盤價" if not ok else "沒有空的份數", o["sig_date"], ver))
                     else:
-                        eq = cash + sum((_units(hist, p, fee) or 0) * (_last(hist, cd, prev or d) or 0) for cd, p in pos.items())
+                        eq = cash + sum((_units(hist, p, fee) or 0) * (open_px[cd] if cd in open_px else (_last(hist, cd, prev or d) or 0))
+                                        for cd, p in pos.items())
                         alloc = min(cash, eq / book)
                         if alloc > 0:
                             cash -= alloc
@@ -149,6 +151,7 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                             c.execute("INSERT INTO paper_pos(book,code,entry_date,entry_px,alloc,score,rule,why,sig_date) "
                                       "VALUES(:book,:code,:entry_date,:entry_px,:alloc,:score,:rule,:why,:sig_date)", p)
                             pos[o["code"]] = p
+                            open_px[o["code"]] = bar["open"] or bar["close"]
                             logs.append((book, d, o["code"], "買進", p["entry_px"], alloc, None, o["rule"], o["why"], o["sig_date"], ver))
                 c.execute("DELETE FROM paper_order WHERE book=? AND code=? AND side=?", (book, o["code"], o["side"]))
             # 2. 收盤判定：持有中的股票
@@ -221,18 +224,32 @@ def _dd(xs: list[float]) -> float | None:
 def summary(db: DB, books=BOOKS, log_n: int = 40) -> dict:
     names = db.get_setting("paperNames") or {}
     out = {"books": [], "started": started(db)}
-    for book in books:
-        nav = [dict(r) for r in db.q("SELECT * FROM paper_nav WHERE book=? ORDER BY date", (book,))]
-        if not nav:
-            continue
+    navs = {b: [dict(r) for r in db.q("SELECT * FROM paper_nav WHERE book=? ORDER BY date", (b,))] for b in books}
+    all_pos = {b: [dict(r) for r in db.q("SELECT * FROM paper_pos WHERE book=? ORDER BY entry_date, code", (b,))] for b in books}
+    active = [b for b in books if navs[b]]
+    held_codes = sorted({r["code"] for b in active for r in all_pos[b]})
+    hist = None
+    if held_codes:
+        since = min(r["entry_date"] for b in active for r in all_pos[b])
+        until = max(navs[b][-1]["date"] for b in active)
+        hist = History(db, held_codes, until, since=since)
+    for book in active:
+        nav = navs[book]
         last = nav[-1]["date"]
         px = {r["code"]: r["close"] for r in db.q("SELECT code, close FROM quotes WHERE date=?", (last,))}
         pos = []
-        for r in db.q("SELECT * FROM paper_pos WHERE book=? ORDER BY entry_date, code", (book,)):
+        for r in all_pos[book]:
             now = px.get(r["code"])
+            f = hist.factor(r["code"], r["entry_date"]) if hist is not None else None
+            np = _last(hist, r["code"], last) if hist is not None else None
+            if f and np and r["entry_px"]:
+                ret = round((np / (r["entry_px"] * f) - 1) * 100, 2)
+            elif now and r["entry_px"]:
+                ret = round((now / r["entry_px"] - 1) * 100, 2)
+            else:
+                ret = None
             pos.append({"code": r["code"], "name": names.get(r["code"], ""), "entry": r["entry_date"], "entryPx": r["entry_px"],
-                        "close": now, "retPct": round((now / r["entry_px"] - 1) * 100, 2) if now and r["entry_px"] else None,
-                        "rule": r["rule"]})
+                        "close": now, "retPct": ret, "rule": r["rule"]})
         eq = nav[-1]["equity"]
         logs = [dict(r, name=names.get(r["code"], "")) for r in
                 db.q("SELECT * FROM paper_log WHERE book=? ORDER BY date DESC, id DESC LIMIT ?", (book, log_n))]

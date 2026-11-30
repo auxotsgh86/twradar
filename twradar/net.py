@@ -69,10 +69,10 @@ class Fetcher:
             req = urllib.request.Request(url, data=body, headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as resp:
-                    body = resp.read()
+                    raw = resp.read()
                     if resp.headers.get("Content-Encoding") == "gzip":
-                        body = gzip.decompress(body)
-                    return body
+                        raw = gzip.decompress(raw)
+                    return raw
             except urllib.error.HTTPError as e:
                 kind = "blocked" if e.code in (403, 429) else "http"
                 err = FetchError(kind, f"HTTP {e.code}", url)
