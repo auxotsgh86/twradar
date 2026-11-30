@@ -1,0 +1,3 @@
+{
+  "install": "if command -v uv >/dev/null 2>&1; then [ -x .venv/bin/python ] || uv venv --python '>=3.10' .venv; uv pip install --python .venv/bin/python certifi; else [ -x .venv/bin/python ] || python3 -m venv .venv; .venv/bin/pip install --quiet --no-input certifi; fi"
+}
