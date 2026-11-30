@@ -875,31 +875,99 @@ document.addEventListener("click", ev => { const b = ev.target.closest("[data-ho
 /* ---------- 頁面：實盤追蹤（紙上投資組合） ---------- */
 let paperBook = 30;
 let _paperCap = 0;
-/* 衛星資金：只存在這台瀏覽器（localStorage 不能用時只留在記憶體） */
-function paperCapital(v) {
+let _paperCash = 0;
+let _paperBuf = null;
+let _paperMinFee = null;
+function _storeNum(key, v, def, lo, hi) {
   if (v !== undefined) {
-    _paperCap = v;
-    try { localStorage.setItem("twradar.paperCapital", String(v)); } catch (e) { /* 不能存就算了 */ }
-    return v;
+    const n = Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : def));
+    try { localStorage.setItem(key, String(n)); } catch (e) { /* 不能存就算了 */ }
+    return n;
   }
-  if (_paperCap) return _paperCap;
-  try { _paperCap = +localStorage.getItem("twradar.paperCapital") || 0; } catch (e) { _paperCap = 0; }
-  return _paperCap;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw !== null && raw !== "" && Number.isFinite(+raw) ? Math.max(lo, Math.min(hi, +raw)) : def;
+  } catch (e) { return def; }
 }
-/* 買單換成張數：每檔＝資金 ÷ 份數 ÷ 參考價（股），整張以外用零股 */
-function lotText(capital, slots, price) {
-  if (!capital || !price) return "—";
-  const sh = Math.floor(capital / slots / price);
-  if (sh <= 0) return "不足 1 股";
+/* 衛星資金總市值、實際可用現金、開盤緩衝 %、最低手續費（元）：只存在這台瀏覽器 */
+function paperCapital(v) {
+  if (v !== undefined) { _paperCap = _storeNum("twradar.paperCapital", v, 0, 0, 1e12); return _paperCap; }
+  return _paperCap || (_paperCap = _storeNum("twradar.paperCapital", undefined, 0, 0, 1e12));
+}
+function paperCash(v) {
+  if (v !== undefined) { _paperCash = _storeNum("twradar.paperCash", v, 0, 0, 1e12); return _paperCash; }
+  return _paperCash || (_paperCash = _storeNum("twradar.paperCash", undefined, 0, 0, 1e12));
+}
+function paperBuffer(v) {
+  if (v !== undefined) { _paperBuf = _storeNum("twradar.paperBuffer", v, 2, 0, 10); return _paperBuf; }
+  return _paperBuf !== null ? _paperBuf : (_paperBuf = _storeNum("twradar.paperBuffer", undefined, 2, 0, 10));
+}
+function paperMinFee(v) {
+  if (v !== undefined) { _paperMinFee = _storeNum("twradar.paperMinFee", v, 20, 0, 500); return _paperMinFee; }
+  return _paperMinFee !== null ? _paperMinFee : (_paperMinFee = _storeNum("twradar.paperMinFee", undefined, 20, 0, 500));
+}
+/* 買單換成張數：依實際可用預算，扣除開盤緩衝與手續費（含零股最低手續費）後換算，整張以外用零股 */
+function lotText(budget, price, feePct, bufPct, minFee, noteExtra) {
+  if (!isNum(budget) || !price) return "—";
+  if (budget <= 0) return `<span class="muted">現金不足</span>`;
+  const fee = (isNum(feePct) ? feePct : 0.1425) / 100;
+  const buf = isNum(bufPct) ? bufPct : 2;
+  const mf = isNum(minFee) ? minFee : 20;
+  const bufPx = price * (1 + buf / 100);
+  const shByRate = Math.floor(budget / (bufPx * (1 + fee)));
+  const shByMin = budget > mf ? Math.floor((budget - mf) / bufPx) : 0;
+  const sh = Math.min(shByRate, shByMin);
+  if (sh <= 0) return budget <= mf ? `<span class="muted">預算不足手續費</span>` : "不足 1 股";
   const lots = Math.floor(sh / 1000), odd = sh % 1000;
-  return [lots ? `${lots} 張` : "", odd ? `${odd} 股（零股）` : ""].filter(Boolean).join("＋") + `<div class="small muted">約 ${fmt(sh * price, 0)} 元</div>`;
+  const amt = sh * price;
+  const notes = [`約 ${fmt(amt, 0)} 元`];
+  if (!lots) notes.push("純零股 9:10 起撮合");
+  if (mf > 0 && amt * fee < mf) notes.push(`最低手續費 ${fmt(mf, 0)} 元（約 ${fmt(mf / amt * 100, 2)}%）`);
+  if (noteExtra) notes.push(noteExtra);
+  return [lots ? `${lots} 張` : "", odd ? `${odd} 股（零股）` : ""].filter(Boolean).join("＋") + `<div class="small muted">${notes.join("・")}</div>`;
+}
+/* 依實際可用現金（優先）與衛星總市值分配明日各筆買單預算 */
+function buyBudgets(b) {
+  const cap = paperCapital(), cashIn = paperCash();
+  const buys = b.orders.filter(r => r.side === "buy");
+  const sells = b.orders.filter(r => r.side === "sell").length;
+  const freeSlots = Math.max(buys.length, b.slots - (b.npos || 0) + sells, 1);
+  if (!cap && !cashIn) return {map: new Map(), backupBudget: null};
+  const unit = cap ? cap / b.slots : cashIn / freeSlots;
+  let rem = cashIn ? cashIn : (cap && isNum(b.availCashPct) ? cap * b.availCashPct / 100 : Infinity);
+  const map = new Map();
+  for (const r of buys) {
+    let alloc, extra = "";
+    if (cashIn) {
+      alloc = Math.min(Math.max(0, rem), unit);
+      rem = Math.max(0, rem - alloc);
+      if (alloc < unit * 0.99) extra = "受可用現金限制";
+    } else {
+      const w = isNum(r.weight) ? r.weight : (1 / b.slots);
+      alloc = cap * w;
+      if (isNum(r.weight) && r.weight < 0.99 / b.slots) extra = `紙上現金受限約 ${fmt(r.weight * 100, 1)}%`;
+    }
+    map.set(r.code, {budget: alloc, extra});
+  }
+  return {map, backupBudget: cashIn ? Math.min(cashIn, unit) : unit};
 }
 function orderRows(b) {
   if (!b.orders.length) return `<tr><td class="l muted" colspan="7">（無）</td></tr>`;
-  const cap = paperCapital();
-  return b.orders.map(r => `<tr><td class="l">${r.side === "sell" ? "賣出" : "買進"}</td><td class="l"><a href="#/stock/${esc(r.code)}">${esc(r.code)}</a> ${esc(r.name || "")}</td>`
-    + `<td class="num">${fmt(r.close, 2)}</td><td class="num">${r.side === "sell" ? "全部" : lotText(cap, b.slots, r.close)}</td>`
-    + `<td class="l num">${esc(r.sig_date)}</td><td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td><td class="num">${fmt(r.score, 1)}</td></tr>`).join("");
+  const buf = paperBuffer(), mf = paperMinFee(), {map} = buyBudgets(b);
+  return b.orders.map(r => {
+    const info = map.get(r.code);
+    const qty = r.side === "sell" ? "全部" : lotText(info ? info.budget : null, r.close, b.feePct, buf, mf, info ? info.extra : "");
+    return `<tr><td class="l">${r.side === "sell" ? "賣出" : "買進"}</td><td class="l"><a href="#/stock/${esc(r.code)}">${esc(r.code)}</a> ${esc(r.name || "")}${r.alert ? " " + alertBadge(r.alert) : ""}</td>`
+      + `<td class="num">${fmt(r.close, 2)}</td><td class="num">${qty}</td>`
+      + `<td class="l num">${esc(r.sig_date)}</td><td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td><td class="num">${fmt(r.score, 1)}</td></tr>`;
+  }).join("");
+}
+function backupRows(b) {
+  if (!b.backups || !b.backups.length) return "";
+  const buf = paperBuffer(), mf = paperMinFee(), {backupBudget} = buyBudgets(b);
+  return b.backups.map((r, i) => `<tr><td class="num">${i + 1}</td><td class="l"><a href="#/stock/${esc(r.code)}">${esc(r.code)}</a> ${esc(r.name || "")}${r.alert ? " " + alertBadge(r.alert) : ""}</td>`
+    + `<td class="num">${fmt(r.close, 2)}</td><td class="num">${lotText(backupBudget, r.close, b.feePct, buf, mf, "")}</td>`
+    + `<td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td><td class="num">${fmt(r.score, 1)}</td></tr>`).join("");
 }
 const upDown = v => isNum(v) ? `<span style="color:${v > 0 ? "var(--up)" : v < 0 ? "var(--down)" : "inherit"}">${fmtP(v)}</span>` : "—";
 async function viewPaper() {
@@ -916,32 +984,52 @@ async function viewPaper() {
     const chart = lineChart(C.map(r => r[0].slice(0, 4) + "-" + r[0].slice(4, 6) + "-" + r[0].slice(6)),
       [{values: C.map(r => (r[1] - 1) * 100), color: "var(--up)", width: 2.2, dot: true}, {values: C.map(r => isNum(r[2]) ? (r[2] - 1) * 100 : null), color: "var(--na)", width: 1.6, dot: true}], {h: 240});
     const rows = (xs, f) => xs.length ? xs.map(f).join("") : `<tr><td class="l muted" colspan="9">（無）</td></tr>`;
-    const link = r => `<a href="#/stock/${esc(r.code)}">${esc(r.code)}</a> ${esc(r.name || "")}`;
+    const link = r => `<a href="#/stock/${esc(r.code)}">${esc(r.code)}</a> ${esc(r.name || "")}${r.alert ? " " + alertBadge(r.alert) : ""}`;
+    const hasBackups = b.backups && b.backups.length > 0;
+    const hasExcluded = b.excluded && b.excluded.length > 0;
+    const shadowTxt = isNum(b.shadowDdPct) ? `影子曲線（假設無熔斷）目前距高點 ${fmt(b.shadowDdPct, 1)}%` : "影子曲線";
     $("#view").innerHTML = `<section class="panel" style="display:flex;flex-direction:column;gap:12px">
       <div class="row between"><div><h2>實盤追蹤（紙上投資組合）</h2><div class="small muted">${esc(b.start)} 起、共 ${b.days} 個交易日・最新 ${esc(b.latest)}・規則版本 ${b.versions.map(esc).join("、")}</div></div>
         <div class="row"><label class="small muted" for="pbook">資金份數</label><select id="pbook">${s.books.map(x => `<option value="${x.slots}"${x.slots === paperBook ? " selected" : ""}>${x.slots} 份</option>`).join("")}</select></div></div>
-      <div class="banner small">每天收盤後照<b>當時</b>的規則決定、隔天開盤成交，記下後不再重算，所以這是完全沒有事後調整的成績。資金平均分成 ${b.slots} 份，訊號比空位多時挑法人 5 日買超最強的；不加碼、不減碼；扣手續費與證交稅。對照組是同一天開始持有 0050（含息）。</div>
+      <div class="banner small">每天收盤後照<b>當時</b>的規則決定、隔天開盤成交，記下後不再重算，所以這是完全沒有事後調整的成績。資金平均分成 ${b.slots} 份，訊號比空位多時挑法人 5 日買超最強的（處置股直接剔除，改由候補遞補）；不加碼、不減碼；扣手續費與證交稅。對照組是同一天開始持有 0050（含息）。</div>
       <div class="market"><div><span class="muted small">訊號組合</span><br><b>${upDown(b.totalPct)}</b></div><div><span class="muted small">0050</span><br><b>${upDown(b.benchPct)}</b></div>
         <div><span class="muted small">最大回落（組合／0050）</span><br><b>${fmt(b.maxDD, 2)}% ／ ${fmt(b.benchMaxDD, 2)}%</b></div>
         <div><span class="muted small">持股／現金</span><br><b>${b.npos} 檔／${fmt(b.cashPct, 1)}%</b></div>
         <div><span class="muted small">已出場</span><br><b>${b.closed} 筆${isNum(b.winPct) ? `，勝率 ${fmt(b.winPct, 1)}%，平均 ${fmtP(b.avgRet)}` : ""}</b></div></div>
       <div><div class="small"><span style="color:var(--up)">━</span> 訊號組合　<span style="color:var(--na)">━</span> 0050（累積報酬 %）</div>${chart}</div>
-      <h3>持有中</h3><div class="tablewrap"><table><thead><tr><th class="l">股票</th><th class="l">買進日</th><th>買進價</th><th>收盤</th><th>報酬</th><th class="l">規則</th></tr></thead><tbody>
+      <h3>持有中</h3><div class="tablewrap"><table><thead><tr><th class="l">股票</th><th class="l">買進日</th><th>買進價</th><th>收盤</th><th>報酬（含息）</th><th class="l">規則</th></tr></thead><tbody>
         ${rows(b.positions, r => `<tr><td class="l">${link(r)}</td><td class="l num">${esc(r.entry)}</td><td class="num">${fmt(r.entryPx, 2)}</td><td class="num">${fmt(r.close, 2)}</td><td class="num">${upDown(r.retPct)}</td><td class="l">${esc(r.rule)}</td></tr>`)}</tbody></table></div>
       <h3>明天開盤要執行</h3>
-      ${b.halted ? `<div class="banner small" style="border-color:var(--down)">⚠ 熔斷中：組合從高點回落 ${fmt(b.ddPct, 1)}%（達 ${b.breaker[0]}%），暫停新的上車；回到 −${b.breaker[1]}% 以內才恢復。持有中的照規則出場。</div>`
-        : `<div class="small muted">熔斷：組合從高點回落 ${fmt(b.ddPct, 1)}%（達 −${b.breaker[0]}% 會暫停上車）</div>`}
-      <div class="row small"><label for="pcap">衛星資金目前市值（元）</label><input id="pcap" type="number" min="0" step="10000" style="width:10em" value="${paperCapital() || ""}" placeholder="例如 1000000">
-        <span class="muted">只存在這台瀏覽器；用來把買單換成張數（每檔＝資金 ÷ ${b.slots}）</span></div>
+      ${b.halted ? `<div class="banner small" style="border-color:var(--down)">⚠ 熔斷中：組合從高點回落 ${fmt(b.ddPct, 1)}%（達 ${b.breaker[0]}%），暫停新的上車；${shadowTxt}，回到 −${b.breaker[1]}% 以內即恢復並重設高點。持有中的照規則出場。</div>`
+        : `<div class="small muted">熔斷：組合從高點回落 ${fmt(b.ddPct, 1)}%（達 −${b.breaker[0]}% 會暫停上車；${shadowTxt}，回到 −${b.breaker[1]}% 以內即恢復）</div>`}
+      <div class="row small" style="flex-wrap:wrap;gap:8px 12px">
+        <label for="pcash">實際可用現金（元）</label><input id="pcash" type="number" min="0" step="10000" style="width:9em" value="${paperCash() || ""}" placeholder="含明日賣出款">
+        <label for="pcap">衛星總市值（元）</label><input id="pcap" type="number" min="0" step="10000" style="width:9em" value="${paperCapital() || ""}" placeholder="算單份上限">
+        <label for="pbuf">開盤緩衝 %</label><input id="pbuf" type="number" min="0" max="10" step="0.5" style="width:4.5em" value="${paperBuffer()}">
+        <label for="pminfee">最低手續費（元）</label><input id="pminfee" type="number" min="0" max="500" step="1" style="width:4.5em" value="${paperMinFee()}">
+      </div>
+      <div class="small muted">以上數字只存在這台瀏覽器。建議優先填「實際可用現金（含明日賣出款）」，系統會依買單順位扣除（單檔上限為衛星總市值 ÷ ${b.slots}），並預留開盤緩衝與手續費（${fmt(isNum(b.feePct) ? b.feePct : 0.1425, 4)}%，最低 ${fmt(paperMinFee(), 0)} 元）。</div>
       <div class="tablewrap"><table><thead><tr><th class="l">動作</th><th class="l">股票</th><th>參考價</th><th>建議數量</th><th class="l">判定日</th><th class="l">原因</th><th>分數</th></tr></thead><tbody id="porders">
         ${orderRows(b)}</tbody></table></div>
-      <p class="small muted">參考價是最新收盤價，實際以開盤價成交；建議數量＝（資金 ÷ 份數）÷ 參考價，整張以外的部分用零股。賣出＝這檔全部賣掉。下單前請自行確認。</p>
+      ${hasExcluded ? `<div class="small muted">已因處置剔除買單（分盤撮合、須預收款券，已改由候補遞補）：${b.excluded.map(r => link(r)).join("、")}</div>` : ""}
+      <p class="small muted">參考價是最新收盤價，實際以開盤價成交；建議數量已扣除開盤緩衝與手續費（含零股最低手續費）。整張以外改用零股（純零股為 9:10 起盤中撮合）。標示「注意」為交易所注意公告。賣出＝這檔全部賣掉。下單前請自行確認。</p>
+      ${hasBackups ? `<h4>候補上車（前 ${b.backups.length} 順位）</h4>
+      <p class="small muted">${b.halted ? "熔斷期間僅供觀察參考，系統不會自動下單。" : "清單上若遇開盤鎖漲停買不到或臨時處置，請照 1 → 2 → 3 順序遞補，不臨場挑選。"}</p>
+      <div class="tablewrap"><table><thead><tr><th>#</th><th class="l">股票</th><th>參考價</th><th>建議數量</th><th class="l">原因</th><th>分數</th></tr></thead><tbody id="pbackups">
+        ${backupRows(b)}</tbody></table></div>` : ""}
       <h3>最近成交</h3><div class="tablewrap"><table><thead><tr><th class="l">成交日</th><th class="l">動作</th><th class="l">股票</th><th>價格</th><th>報酬</th><th class="l">原因</th></tr></thead><tbody>
         ${rows(b.log, r => `<tr><td class="l num">${esc(r.date)}</td><td class="l">${esc(r.side)}</td><td class="l">${link(r)}</td><td class="num">${fmt(r.px, 2)}</td><td class="num">${upDown(r.ret)}</td><td class="l" style="white-space:normal">${esc(r.rule)}${r.why ? "：" + esc(r.why) : ""}</td></tr>`)}</tbody></table></div>
       <p class="small muted">紙上模擬，不是實際下單；成交價用開盤價，實際可能有滑價。至少累積幾個月、經歷過一次明顯修正，才足以判斷訊號是否真的有效。</p>
     </section>`;
+    const refreshOrders = () => {
+      $("#porders").innerHTML = orderRows(b);
+      if ($("#pbackups")) $("#pbackups").innerHTML = backupRows(b);
+    };
     $("#pbook").addEventListener("change", ev => { paperBook = +ev.target.value; draw(); });
-    $("#pcap").addEventListener("input", ev => { paperCapital(+ev.target.value || 0); $("#porders").innerHTML = orderRows(b); });
+    $("#pcash").addEventListener("input", ev => { paperCash(+ev.target.value || 0); refreshOrders(); });
+    $("#pcap").addEventListener("input", ev => { paperCapital(+ev.target.value || 0); refreshOrders(); });
+    $("#pbuf").addEventListener("input", ev => { paperBuffer(ev.target.value === "" ? 0 : +ev.target.value); refreshOrders(); });
+    $("#pminfee").addEventListener("input", ev => { paperMinFee(ev.target.value === "" ? 0 : +ev.target.value); refreshOrders(); });
   };
   draw();
 }

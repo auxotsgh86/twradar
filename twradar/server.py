@@ -731,7 +731,7 @@ def make_handler(app: App):
 
             if head == "paper" and method == "GET":
                 from . import paper
-                return self.json(paper.summary(app.db))
+                return self.json(paper.summary(app.db, S=app.settings.get()))
 
             if head == "flows" and method == "GET":
                 try:

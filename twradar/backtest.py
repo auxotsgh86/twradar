@@ -321,7 +321,8 @@ def simulate(hist: History, code: str, dates: list[str], universe: dict, P: dict
             pos.peak = max(pos.peak, bar["close"])
             pos.low = min(pos.low, bar["low"] or bar["close"])
             f = hist.factor(code, d) or 1.0
-            stock.update(holding=True, cost=pos.avg / f, buyDate=pos.entry_date)
+            # pos.avg 已含買進手續費，profit_pct 會再乘 (1 + fee)，此處還原為不含手續費的買進均價
+            stock.update(holding=True, cost=pos.avg / (f * (1 + fee)), buyDate=pos.entry_date)
             r2 = dict(rec, peakClose=pos.peak / f)
         sig = evaluate(r2, stock, P, S)
         light, rule = sig["light"], sig.get("rule", "")
@@ -398,7 +399,28 @@ def _curve_stats(curve: list[tuple[str, float]], split: str) -> dict:
 RISK_PCT = 0.8          # 風險部位：每筆停損時最多虧總資產的 %
 RISK_STOP = (3.0, 10.0)  # 停損距離（%）＝ 2 × 近 20 日平均真實波幅，限制在 3%～10%（10% 是規則的虧損停損）
 RISK_CAP = 1.5          # 單筆最多「總資產 ÷ 份數」的 1.5 倍
-BREAKER = (15.0, 10.0)  # 熔斷：組合從高點回落 ≥ 15% 停止新的上車，回到 −10% 以內才恢復
+BREAKER = (15.0, 10.0)  # 熔斷：組合從高點回落 ≥ 15% 停止新的上車，影子曲線（或組合本身）回到高點 −10% 以內恢復
+
+
+def breaker_step(halted: bool, eq: float, peak: float, shadow_dd: float | None = None) -> tuple[bool, float]:
+    """依當日收盤淨值與影子資金曲線回落更新熔斷狀態，回傳 (halted, peak)。
+
+    - 觸發：真實組合自高點回落 ≥ BREAKER[0]%（−15%）。
+    - 解除：真實組合回到 −BREAKER[1]%（−10%）以內（保留原高點 peak），
+      或影子資金曲線（假設無熔斷、照常買賣）回到它自己高點的 −BREAKER[1]% 以內
+      （解除同時將真實組合的 peak 重設為當日淨值，避免全現金時永遠無法恢復而死鎖）。
+    """
+    peak = max(peak, eq) if peak else eq
+    dd = (eq / peak - 1) * 100 if peak else 0.0
+    if halted:
+        if dd > -BREAKER[1]:
+            return False, peak
+        if shadow_dd is not None and shadow_dd > -BREAKER[1]:
+            return False, eq
+        return True, peak
+    if dd <= -BREAKER[0]:
+        return True, peak
+    return False, peak
 
 
 def stop_distance(hist: History, code: str, d: str, n: int = 20) -> float | None:
@@ -425,7 +447,8 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
     每次買進用「當時總資產 ÷ slots」；開盤成交、逐日以收盤計價，沒用到的錢放現金（不計利息）。
     簡化：不含加碼與減碼（每筆一次買進、一次賣出）。
     sizing="risk"：每筆金額＝總資產 × RISK_PCT% ÷ 停損距離（波動大的買少、波動小的買多），上限 RISK_CAP 份。
-    breaker=True：組合從高點回落達 BREAKER[0]% 時不再上車，回到 BREAKER[1]% 以內才恢復（已持有的照規則出場）。"""
+    breaker=True：組合從高點回落達 BREAKER[0]% 時不再上車，影子曲線（假設無熔斷、照常買賣）或組合本身回到高點 BREAKER[1]% 以內才恢復。"""
+    s_curve = dict(portfolio(trades, hist, dates, split, slots, fee, tax, rank=rank, sizing=sizing, breaker=False)["full"]) if breaker else {}
     by_in: dict[str, list] = {}
     by_out: dict[str, list] = {}
     key = (lambda t: (t["entry"], -(t.get("score") if t.get("score") is not None else -1e9), t["code"])) if rank \
@@ -436,7 +459,7 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
             by_out.setdefault(t["exit"], []).append(k)
     cash, pos, last = 1.0, {}, {}
     curve, taken, skipped, expo = [], 0, 0, []
-    peak, halted, halt_days, halted_skips = 1.0, False, 0, 0
+    peak, s_peak, halted, halt_days, halted_skips = 1.0, 1.0, False, 0, 0
 
     def px(code, d, key):
         b = hist.adj.get(code, {}).get(d)
@@ -473,11 +496,13 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
         held = sum(sh * (px(c, d, "close") or 0) for c, sh in pos.values())
         curve.append((d, cash + held))
         expo.append(held / (cash + held) if cash + held else 0)
-        if breaker:     # 收盤判定，隔天開盤生效
-            v = cash + held
-            peak = max(peak, v)
-            dd = (v / peak - 1) * 100
-            halted = dd <= -BREAKER[0] or (halted and dd <= -BREAKER[1])
+        if breaker:     # 收盤判定，隔天開盤生效；用無熔斷影子曲線判斷策略是否恢復有效
+            sv = s_curve.get(d)
+            s_dd = None
+            if sv is not None:
+                s_peak = max(s_peak, sv)
+                s_dd = (sv / s_peak - 1) * 100 if s_peak else 0.0
+            halted, peak = breaker_step(halted, cash + held, peak, s_dd)
             halt_days += halted
     out = _curve_stats(curve, split)
     out.update(slots=slots, taken=taken, skipped=skipped, exposure=round(sum(expo) / len(expo) * 100, 1) if expo else None,

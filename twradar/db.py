@@ -91,6 +91,18 @@ CREATE TABLE IF NOT EXISTS paper_log (         -- 實盤追蹤：成交紀錄（
   id INTEGER PRIMARY KEY AUTOINCREMENT, book INTEGER NOT NULL, date TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL,
   px REAL, amount REAL, ret REAL, rule TEXT, why TEXT, sig_date TEXT, version TEXT
 );
+CREATE TABLE IF NOT EXISTS paper_shadow_nav (  -- 實盤追蹤影子曲線（假設無熔斷、照常買賣，供熔斷解除判斷）
+  book INTEGER NOT NULL, date TEXT NOT NULL, equity REAL, cash REAL, npos INTEGER, peak REAL,
+  PRIMARY KEY (book, date)
+);
+CREATE TABLE IF NOT EXISTS paper_shadow_pos (
+  book INTEGER NOT NULL, code TEXT NOT NULL, entry_date TEXT, entry_px REAL, alloc REAL,
+  PRIMARY KEY (book, code)
+);
+CREATE TABLE IF NOT EXISTS paper_shadow_order (
+  book INTEGER NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, sig_date TEXT, score REAL,
+  PRIMARY KEY (book, code)
+);
 CREATE INDEX IF NOT EXISTS idx_alerts_code ON alerts(code, date);
 CREATE INDEX IF NOT EXISTS idx_quotes_code ON quotes(code, date);
 CREATE INDEX IF NOT EXISTS idx_inst_code ON inst(code, date);
