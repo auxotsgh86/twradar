@@ -44,11 +44,14 @@ def collect(db: DB, client, pairs: list[tuple[str, str]], budget_mb: float = 450
                 vols[(r["code"], r["date"])] = r["volume"]
     st = {"todo": len(todo), "saved": 0, "skipped": len(pairs) - len(todo), "stopped": "", "mb": 0.0}
     empties = 0
+    # 有官方用量（api.usage）時以官方剩餘流量為準：自己的估算（每筆 64 bytes）比實際高約 1.5 倍，會太早停
+    u0 = client.usage() if hasattr(client, "usage") else None
+    official = bool(u0 and u0.get("remaining") is not None)
     for k, (code, d) in enumerate(todo):
-        if client.bytes / 1e6 >= budget_mb:
+        if not official and client.bytes / 1e6 >= budget_mb:
             st["stopped"] = f"已達預估流量上限 {budget_mb:g} MB"
             break
-        if k % 25 == 0:
+        if k % (10 if official else 25) == 0:
             u = client.usage() if hasattr(client, "usage") else None
             if u and u.get("remaining") is not None and u["remaining"] / 1e6 < reserve_mb:
                 st["stopped"] = f"官方剩餘流量 {u['remaining'] / 1e6:.0f} MB，低於保留的 {reserve_mb:g} MB（每個交易日 08:00 重置）"

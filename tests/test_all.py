@@ -2135,6 +2135,14 @@ class TickflowTests(unittest.TestCase):
                 return types.SimpleNamespace(bytes=490 * 10 ** 6, limit_bytes=500 * 10 ** 6, remaining_bytes=10 * 10 ** 6)
         r4 = tickflow.collect(self.db, Sinopac(Low(data), sleep=lambda x: None), [("2330", "20261124")], budget_mb=100)
         self.assertIn("剩餘流量", r4["stopped"])
+        # 有官方用量時不看自己的估算（估算偏高），只看官方剩餘
+        class Plenty(self.FakeApi):
+            def usage(self):
+                return types.SimpleNamespace(bytes=100 * 10 ** 6, limit_bytes=500 * 10 ** 6, remaining_bytes=400 * 10 ** 6)
+        sp5 = Sinopac(Plenty(data), sleep=lambda x: None)
+        sp5.bytes = 10 ** 9
+        r5 = tickflow.collect(self.db, sp5, [("2330", "20261124")], budget_mb=1)
+        self.assertEqual((r5["saved"], r5["stopped"]), (1, ""))
         # 流量用完（有成交卻連續拿到空資料）→ 停止
         api2 = self.FakeApi(data, empty_after=0)
         sp2 = Sinopac(api2, sleep=lambda x: None)
@@ -2145,7 +2153,7 @@ class TickflowTests(unittest.TestCase):
         sp3.bytes = 10 ** 9
         self.assertIn("上限", tickflow.collect(self.db, sp3, [("2330", "20261120")], budget_mb=1)["stopped"])
         s = tickflow.series(self.db, "2330")
-        self.assertEqual([x["buyPct"] for x in s], [round(3 / 7 * 100, 1)])   # 1124 改成舊版後還沒重抓
+        self.assertEqual([x["buyPct"] for x in s], [round(3 / 7 * 100, 1)] * 2)   # 1124 已用新定義重抓
 
     def test_backfill_pairs_and_coverage(self):
         from twradar import tickflow
