@@ -379,8 +379,9 @@ class Crawler:
         cfg = self.cfg
         pairs, _, _ = tickflow.backfill_pairs(self.db, self.settings.get(), cfg.sinopac_backfill_start,
                                               universe=cfg.sinopac_backfill_universe)
-        if not pairs or not tickflow.coverage(self.db, self.settings.get(), cfg.sinopac_backfill_start,
-                                              cfg.sinopac_backfill_universe)["left"]:
+        # 先抓最近一次回溯的交易進場前後幾天（大單研究要用），再照日期由新到舊補整個範圍
+        pairs = tickflow.prioritize(tickflow.trade_pairs(self.db, start=cfg.sinopac_backfill_start), pairs)
+        if not pairs or len(tickflow.done(self.db, pairs)) >= len(pairs):
             return None
         sp = Sinopac.login(cfg.sinopac_api_key, cfg.sinopac_secret_key)
         try:

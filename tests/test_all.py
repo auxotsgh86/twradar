@@ -2087,6 +2087,27 @@ class TickflowTests(unittest.TestCase):
                 for d in ("20261120", "20261123", "20261124"):
                     c.execute("INSERT INTO quotes(date, code, market, close, volume) VALUES(?,?,?,?,?)", (d, code, "TWSE", 100, 5000))
 
+    def test_trade_pairs_priority(self):
+        from twradar import tickflow
+        days = ["20261116", "20261117", "20261118", "20261119", "20261120", "20261123", "20261124", "20261125"]
+        with self.db.tx() as c:
+            for d in days:
+                c.execute("INSERT INTO market(date, taiex) VALUES(?,?)", (d, 20000))
+        root = Path(tempfile.mkdtemp())
+        (root / "20261126-000000").mkdir()
+        f = root / "20261126-000000" / "trades.csv"
+        f.write_text("代號,買進日,出場日\n2330,20261124,20261125\n1101,20261118,20261120\n", encoding="utf-8-sig")
+        self.assertEqual(tickflow.latest_trades_csv(root), f)
+        tp = tickflow.trade_pairs(self.db, f, before=2, after=1)
+        # 新的交易先：2330 買進日前 2 個交易日（含訊號日）＋買進日；1101 同理
+        self.assertEqual(tp, [("2330", "20261120"), ("2330", "20261123"), ("2330", "20261124"),
+                              ("1101", "20261116"), ("1101", "20261117"), ("1101", "20261118")])
+        self.assertEqual(tickflow.trade_pairs(self.db, f, start="20261117", end="20261123", before=2, after=1),
+                         [("2330", "20261120"), ("2330", "20261123"), ("1101", "20261117"), ("1101", "20261118")])
+        self.assertEqual(tickflow.prioritize(tp[:2], [("9999", "20261125"), ("2330", "20261120")]),
+                         [("2330", "20261120"), ("2330", "20261123"), ("9999", "20261125")])
+        self.assertIsNone(tickflow.latest_trades_csv(root / "none"))
+
     def test_aggregate(self):
         from twradar.providers.sinopac import aggregate
         a = aggregate({"close": [100, 100, 101, 50, 100], "volume": [5, 10, 60, 200, 0], "tick_type": [1, 2, 1, 2, 0]})

@@ -476,7 +476,14 @@ def run_tick_history(cfg, args) -> int:
     if not pairs:
         print("期間內沒有交易日")
         return 1
-    print(f"{nc} 檔 × {nd} 天＝{len(pairs)} 組（{pairs[-1][1]}～{pairs[0][1]}，新的先抓）；本次流量上限約 {args.budget_mb:g} MB", flush=True)
+    tp = []
+    if not args.no_trades:
+        tp = tickflow.trade_pairs(db, args.trades or None, norm_date(args.start) if args.start else "20200302",
+                                  norm_date(args.end) if args.end else "99999999")
+        if tp:
+            print(f"優先：回測交易進場前後 {len(tp)} 組（{args.trades or tickflow.latest_trades_csv()}）", flush=True)
+    pairs = tickflow.prioritize(tp, pairs)
+    print(f"{nc} 檔 × {nd} 天，連同優先的共 {len(pairs)} 組（範圍內新的先抓）；本次流量上限約 {args.budget_mb:g} MB", flush=True)
     try:
         sp = _sinopac(cfg)
     except SinopacError as e:
@@ -500,7 +507,10 @@ def run_tick_coverage(cfg, args) -> int:
     db, st = open_all(cfg)
     c = tickflow.coverage(db, st.get(), args.start, args.universe)
     print(f"補抓範圍：{c['stocks']} 檔 × {c['days']} 天＝{c['total']} 組｜已完成 {c['done']}（{c['done'] / c['total'] * 100 if c['total'] else 0:.1f}%）"
-          f"、剩 {c['left']}｜已有資料 {c['from'] or '—'}～{c['to'] or '—'}｜資料表共 {c['rows']} 列")
+          f"、剩 {c['left']}"
+          + (f"｜其中回測交易進場前後 {c['tradePairs']} 組，已完成 {c['tradeDone']}（{c['tradeDone'] / c['tradePairs'] * 100:.1f}%）"
+             if c["tradePairs"] else "")
+          + f"｜已有資料 {c['from'] or '—'}～{c['to'] or '—'}｜資料表共 {c['rows']} 列")
     s = db.get_setting("tickBackfill")
     if s:
         print(f"上次自動補抓：{s.get('at')}｜存 {s.get('saved')}、剩 {s.get('left')}" + (f"｜{s['stopped']}" if s.get("stopped") else ""))
@@ -685,6 +695,8 @@ def main(argv=None) -> None:
     th.add_argument("--start", default="20241001")
     th.add_argument("--end")
     th.add_argument("--budget-mb", type=float, default=450, help="本次預估流量上限（未交易帳戶每日 500 MB）")
+    th.add_argument("--trades", help="優先補抓這個 trades.csv 的交易進場前後幾天（預設：最近一次回溯）")
+    th.add_argument("--no-trades", action="store_true", help="不優先補抓回測交易")
     th.add_argument("--reserve-mb", type=float, default=15, help="官方剩餘流量低於這個就停（自動排程保留 120 MB 給收盤後的每日收集）")
     tc = sub.add_parser("tick-coverage", help="永豐逐筆彙總的補抓進度")
     tc.add_argument("--start", default="20241001")

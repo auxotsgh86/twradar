@@ -113,11 +113,58 @@ def backfill_pairs(db: DB, S: dict, start: str = "20241001", end: str = "9999999
     return [(c, d) for d in days for c in sorted(codes)], len(codes), len(days)
 
 
-def coverage(db: DB, S: dict, start: str = "20241001", universe: str = "watchlist,大型") -> dict:
+TRADE_BEFORE = 5   # 回測交易優先：訊號日（買進日前一個交易日）往前共 5 天
+TRADE_AFTER = 1    # 加上買進日本身
+
+
+def latest_trades_csv(root=None):
+    """最近一次回溯分析的 trades.csv（~/twradar-data/backtest/*/trades.csv，取最新的）。"""
+    from pathlib import Path
+    from .config import home_dir
+    root = Path(root) if root else home_dir() / "backtest"
+    files = sorted(root.glob("*/trades.csv"), key=lambda f: f.stat().st_mtime) if root.is_dir() else []
+    return files[-1] if files else None
+
+
+def trade_pairs(db: DB, path=None, start: str = "20241001", end: str = "99999999",
+                before: int = TRADE_BEFORE, after: int = TRADE_AFTER) -> list[tuple[str, str]]:
+    """回測交易的進場前後幾天：買進日前 before 個交易日（含訊號日）＋買進日起 after 天。新的交易先抓。
+    path 不給就用最近一次回溯的 trades.csv；找不到就回傳空清單。"""
+    import bisect
+    import csv
+    path = path or latest_trades_csv()
+    if not path:
+        return []
+    days = [r["date"] for r in db.q("SELECT date FROM market WHERE taiex IS NOT NULL ORDER BY date")]
+    if not days:
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = [(r["代號"], r["買進日"]) for r in csv.DictReader(f) if r.get("代號") and r.get("買進日")]
+    out, seen = [], set()
+    for code, entry in sorted(rows, key=lambda x: (x[1], x[0]), reverse=True):
+        i = bisect.bisect_left(days, entry)
+        for d in days[max(0, i - before):i + after]:
+            if start <= d <= end and (code, d) not in seen:
+                seen.add((code, d))
+                out.append((code, d))
+    return out
+
+
+def prioritize(first: list[tuple[str, str]], rest: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """first 排前面、rest 接在後面，去重。"""
+    seen = set(first)
+    return list(first) + [p for p in rest if p not in seen]
+
+
+def coverage(db: DB, S: dict, start: str = "20241001", universe: str = "watchlist,大型", trades: bool = True) -> dict:
     pairs, nc, nd = backfill_pairs(db, S, start, universe=universe)
-    have = done(db, pairs)
-    got = [d for c, d in pairs if (c, d) in have]
-    return {"stocks": nc, "days": nd, "total": len(pairs), "done": len(have), "left": len(pairs) - len(have),
+    tp = trade_pairs(db, start=start) if trades else []
+    allp = prioritize(tp, pairs)
+    have = done(db, allp)
+    got = [d for c, d in allp if (c, d) in have]
+    tdone = sum(1 for p in tp if p in have)
+    return {"stocks": nc, "days": nd, "total": len(allp), "done": len(have), "left": len(allp) - len(have),
+            "tradePairs": len(tp), "tradeDone": tdone,
             "from": min(got) if got else None, "to": max(got) if got else None,
             "rows": db.one("SELECT COUNT(*) AS n FROM tickflow WHERE src=?", (SRC,))["n"]}
 
