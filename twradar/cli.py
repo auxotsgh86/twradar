@@ -567,6 +567,28 @@ def run_alpha(cfg, args) -> int:
     return 0
 
 
+def _latest_result(args):
+    if args.result:
+        return args.result
+    root = home_dir() / "backtest"
+    runs = sorted(root.glob("*/result.json")) if root.exists() else []
+    return runs[-1] if runs else None
+
+
+def run_compare(cfg, args) -> int:
+    """對照組比較表：最近一次回溯（或 --result 指定的 result.json）。"""
+    import json
+    from . import compare
+    path = _latest_result(args)
+    if not path:
+        print("找不到回溯結果：先跑 backtest，或用 --result 指定 result.json")
+        return 1
+    r = json.loads(open(path, encoding="utf-8").read())
+    print(f"（{path}）")
+    print(compare.render(r, tuple(f"{x}排序" for x in args.slots.split(","))))
+    return 0
+
+
 def run_pivot(cfg, args) -> int:
     from . import pivot
     from .dates import norm_date
@@ -705,6 +727,9 @@ def main(argv=None) -> None:
     al_.add_argument("--result", help="result.json 路徑（預設：最近一次回溯）")
     al_.add_argument("--slots", help="只看某一種份數，例如 30排序")
     al_.add_argument("--paper", action="store_true", help="改看實盤追蹤")
+    cp = sub.add_parser("compare", help="回溯對照組的比較表（可直接複製貼上）")
+    cp.add_argument("--result", help="result.json 路徑（預設：最近一次回溯）")
+    cp.add_argument("--slots", default="20,30", help="要看的份數，逗號分隔（10、20、30）")
     pv = sub.add_parser("pivot-study", help="平點研究：W 天斜率由跌（漲）轉平之後的報酬（不影響規則）")
     pv.add_argument("--start")
     pv.add_argument("--end")
@@ -795,6 +820,8 @@ def main(argv=None) -> None:
         sys.exit(run_tick_coverage(cfg, args))
     elif args.cmd == "tick-history":
         sys.exit(run_tick_history(cfg, args))
+    elif args.cmd == "compare":
+        sys.exit(run_compare(cfg, args))
     elif args.cmd == "alpha-study":
         sys.exit(run_alpha(cfg, args))
     elif args.cmd == "pivot-study":

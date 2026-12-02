@@ -1822,6 +1822,10 @@ class BacktestTests(unittest.TestCase):
         self.assertGreater(res["results"][0]["trades"]["全期"]["n"], 0)
         self.assertEqual(res["results"][1]["trades"]["全期"]["n"], 0)
         self.assertTrue(B.preset_variants(["midcap"], {}))
+        from twradar import compare
+        txt = compare.render(json.loads(B.to_json(res)))
+        self.assertIn("全不上", txt)
+        self.assertIn("20 份挑最強", txt)
 
     def test_not_enough_data(self):
         import contextlib
