@@ -1804,9 +1804,15 @@ class BacktestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             B.parse_grid(["a=" + ",".join(map(str, range(61)))])
         conf = B.BTConfig(start=self.dates[80], end=self.dates[-1], split=self.dates[120],
-                          variants=[("x", {"pullbackDays": 5})])
+                          variants=[("x", {"noSuchParam": 5})])
         with self.assertRaises(ValueError):
             B.run(self.db, self.st.get(), conf)
+        # 指標參數（回測天數）可以當對照組：另用一份指標快取重算
+        conf = B.BTConfig(start=self.dates[80], end=self.dates[-1], split=self.dates[120],
+                          variants=[("目前", {}), ("近 3 日", {"pullbackDays": 3}), ("目前2", {})])
+        res = B.run(self.db, self.st.get(), conf)
+        self.assertEqual([r["name"] for r in res["results"]], ["目前", "近 3 日", "目前2"])
+        self.assertEqual(res["results"][0]["trades"], res["results"][2]["trades"])
 
     def test_not_enough_data(self):
         import contextlib

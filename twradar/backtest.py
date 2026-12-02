@@ -677,9 +677,6 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
             if cid not in _CONDS and cid not in {c["id"] for c in settings.get("conditions", [])}:
                 raise ValueError(f"未知的條件：{cid}")
         over = {k: v for k, v in over.items() if not k.startswith("_")}
-        bad = [k for k in over if k in INDICATOR_PARAMS]
-        if bad:
-            raise ValueError(f"參數組合不能包含 {', '.join(bad)}（會改變指標計算）")
         unknown = [k for k in over if k not in P0]
         if unknown:
             raise ValueError(f"未知的參數：{', '.join(unknown)}")
@@ -711,7 +708,8 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
                             b[h].append(v)
     baseline = {k: {h: _stats(v) for h, v in hs.items()} for k, hs in base_raw.items()}
 
-    rec_cache: dict = {}
+    rec_caches: dict = {}    # 指標參數（例如回測天數）不同的組別各用一份快取
+    rec_cache: dict = rec_caches.setdefault(tuple(P0.get(k) for k in INDICATOR_PARAMS), {})
     results = []
     from .alpha import decompose
     _h0 = History(db, ["0050"], dates[-1])
@@ -723,11 +721,12 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
     for vi, (name, over) in enumerate(cfg.variants):
         S, pover = apply_variant(settings, over)
         P = {**P0, **pover}
+        rcache = rec_caches.setdefault(tuple(P.get(k) for k in INDICATOR_PARAMS), {})
         vcfg = dataclasses.replace(cfg, max_adds=over["_maxAdds"]) if "_maxAdds" in over else cfg
         events: list | None = [] if vi == 0 else None   # 事件研究只對目前設定做
         trades: list[dict] = []
         for ci, code in enumerate(codes):
-            trades += simulate(hist, code, dates, universe, P, S, vcfg, rec_cache, events, regimes)
+            trades += simulate(hist, code, dates, universe, P, S, vcfg, rcache, events, regimes)
             if progress:
                 progress(vi, len(cfg.variants), ci + 1, len(codes))
         res = {"name": name, "params": over, "trades": summarize_trades(trades, cfg.split), "equity": equity_curve(trades),
@@ -757,7 +756,9 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
                                 for k in ("10", "10排序", "20排序", "30排序")}
         if vi == 0 and cfg.study:
             from .study import condition_study
-            res["conditions"] = condition_study(hist, dates, universe, P, S, cfg.split, rec_cache, regimes)
+            res["conditions"] = condition_study(hist, dates, universe, P, S, cfg.split, rcache, regimes)
+        if rcache is not rec_cache:     # 非預設指標參數的快取用完就丟，省記憶體
+            rec_caches.pop(tuple(P.get(k) for k in INDICATOR_PARAMS), None)
         if events is not None:
             res["events"] = summarize_events(events, baseline, cfg.split)
             res["eventCount"] = len(events)
@@ -877,6 +878,7 @@ def _veto_ids(settings: dict) -> list[str]:
 def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
     """內建的規則對照組：
     flatturn 月線由下彎轉平＋5 日線向上的上車：另開路線（含帶量紅K、相鄰門檻）、只用這條
+    bias 月線乖離上限（8／10／12／15%）、回測月線限近 3／5 日、兩者合併
     quiet   量縮不停損的穩健性：門檻 0.7～1.0 倍、只套停損／獲利出場、＋法人剛開始連買、不加碼
     accel   斜率變化×成交量變化×法人慣性（出場：減速＋量增、只看減速、慣性中斷；減碼；量縮不停損；上車：剛開始連買、持續買超）
     v07     v0.7（前一版：沒有量縮不停損）
@@ -987,6 +989,13 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
             out.append(("另開路線（前 10 日下彎 ≥ 3%）", {"_playbooks": ft("extra"), "flatPriorPct": 3}))
             out.append(("另開路線（近 10 日 ±1%）", {"_playbooks": ft("extra"), "flatNowPct": 1}))
             out.append(("只用月線轉平上車（取代趨勢向上）", {"_playbooks": ft("only")}))
+        elif n == "bias":   # 外部建議：月線乖離太大不追（「回測月線有守」可能是 10 天前的事，之後已經噴出一段）
+            from .rules import entry_with
+            for v in (8, 10, 12, 15):
+                out.append((f"上車時月線乖離 ≤ {v}%", {"_playbooks": entry_with("notExtendedMa20"), "maxBiasMa20Pct": v}))
+            for d in (3, 5):
+                out.append((f"回測月線限近 {d} 日（原 10 日）", {"pullbackDays": d}))
+            out.append(("近 5 日回測＋乖離 ≤ 12%", {"_playbooks": entry_with("notExtendedMa20"), "maxBiasMa20Pct": 12, "pullbackDays": 5}))
         elif n == "quiet":   # 「量縮時不因跌破月線出場」的穩健性：相鄰門檻、只套停損／獲利出場、疊加法人剛開始連買
             from .rules import accel_playbooks as ap
             for v in (0.7, 0.8, 0.9, 1.0):
@@ -1041,7 +1050,7 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
         elif n == "market":
             out.append(("不用大盤逆風", {"_drop": ["marketWeak"]}))
         else:
-            raise ValueError(f"未知的對照組：{n}（可用：audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
+            raise ValueError(f"未知的對照組：{n}（可用：bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
     return out
 
 
