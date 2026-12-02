@@ -1813,6 +1813,15 @@ class BacktestTests(unittest.TestCase):
         res = B.run(self.db, self.st.get(), conf)
         self.assertEqual([r["name"] for r in res["results"]], ["目前", "近 3 日", "目前2"])
         self.assertEqual(res["results"][0]["trades"], res["results"][2]["trades"])
+        # 對照組可以指定不上車的股票組
+        tags = sorted({tuple(t["tags"]) for t in B.run(self.db, self.st.get(), B.BTConfig(
+            start=self.dates[80], end=self.dates[-1], split=self.dates[120]))["results"][0].get("tradeList", [])})
+        conf = B.BTConfig(start=self.dates[80], end=self.dates[-1], split=self.dates[120],
+                          variants=[("目前", {}), ("全不上", {"_skipTags": tags or [("x",)]})])
+        res = B.run(self.db, self.st.get(), conf)
+        self.assertGreater(res["results"][0]["trades"]["全期"]["n"], 0)
+        self.assertEqual(res["results"][1]["trades"]["全期"]["n"], 0)
+        self.assertTrue(B.preset_variants(["midcap"], {}))
 
     def test_not_enough_data(self):
         import contextlib

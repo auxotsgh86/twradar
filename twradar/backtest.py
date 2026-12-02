@@ -46,6 +46,7 @@ class BTConfig:
     variants: list[tuple[str, dict]] = field(default_factory=lambda: [("目前設定", {})])
     study: bool = False             # 條件研究（每個條件的區分力）
     scan: bool = False              # 全市場掃描的排序驗證
+    skip_tags: tuple = ()           # 對照組用：股票組剛好是這些組合（例如 ("中型",)＝不在觀察清單的中型股）就不上車
 
 
 # ---------------- 股票池 ----------------
@@ -349,7 +350,7 @@ def simulate(hist: History, code: str, dates: list[str], universe: dict, P: dict
                 events.append({**base, "kind": ("退場：" if h["light"] == "exit" else "減碼：") + h["rule"], **_f(hist.fwd(code, d))})
         sig_day = d
         if pos is None:
-            if light == "go" and tags:
+            if light == "go" and tags and not any(set(tags) == set(k) for k in cfg.skip_tags):
                 f5, t5, v5 = r2.get("foreign5d"), r2.get("trust5d"), r2.get("vol5")
                 score = ((f5 or 0) + (t5 or 0)) / (v5 * 5) * 100 if v5 and (f5 is not None or t5 is not None) else None
                 pending = ("buy", sorted(tags), rule, sig.get("entryReasons") or [], score)
@@ -723,6 +724,8 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
         P = {**P0, **pover}
         rcache = rec_caches.setdefault(tuple(P.get(k) for k in INDICATOR_PARAMS), {})
         vcfg = dataclasses.replace(cfg, max_adds=over["_maxAdds"]) if "_maxAdds" in over else cfg
+        if "_skipTags" in over:
+            vcfg = dataclasses.replace(vcfg, skip_tags=tuple(tuple(k) for k in over["_skipTags"]))
         events: list | None = [] if vi == 0 else None   # 事件研究只對目前設定做
         trades: list[dict] = []
         for ci, code in enumerate(codes):
@@ -878,6 +881,7 @@ def _veto_ids(settings: dict) -> list[str]:
 def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
     """內建的規則對照組：
     flatturn 月線由下彎轉平＋5 日線向上的上車：另開路線（含帶量紅K、相鄰門檻）、只用這條
+    midcap 不上中型股（不在清單的／含清單）、不上上櫃、兩者都不上、只上大型
     bias 月線乖離上限（8／10／12／15%）、回測月線限近 3／5 日、兩者合併
     quiet   量縮不停損的穩健性：門檻 0.7～1.0 倍、只套停損／獲利出場、＋法人剛開始連買、不加碼
     accel   斜率變化×成交量變化×法人慣性（出場：減速＋量增、只看減速、慣性中斷；減碼；量縮不停損；上車：剛開始連買、持續買超）
@@ -989,6 +993,13 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
             out.append(("另開路線（前 10 日下彎 ≥ 3%）", {"_playbooks": ft("extra"), "flatPriorPct": 3}))
             out.append(("另開路線（近 10 日 ±1%）", {"_playbooks": ft("extra"), "flatNowPct": 1}))
             out.append(("只用月線轉平上車（取代趨勢向上）", {"_playbooks": ft("only")}))
+        elif n == "midcap":   # 中型股（不在觀察清單）樣本內每半年都賠：不上車，空出的位子讓其他股票遞補
+            out.append(("不上中型（清單內的照上）", {"_skipTags": [("中型",)]}))
+            out.append(("不上中型（含清單內的）", {"_skipTags": [("中型",), ("中型", "觀察清單")]}))
+            out.append(("不上上櫃（清單內的照上）", {"_skipTags": [("上櫃",)]}))
+            out.append(("不上中型、上櫃（清單內的照上）", {"_skipTags": [("中型",), ("上櫃",)]}))
+            out.append(("只上大型（不上中型、上櫃、只在清單的）", {"_skipTags": [("中型",), ("上櫃",), ("觀察清單",),
+                                                                ("中型", "觀察清單"), ("上櫃", "觀察清單")]}))
         elif n == "bias":   # 外部建議：月線乖離太大不追（「回測月線有守」可能是 10 天前的事，之後已經噴出一段）
             from .rules import entry_with
             for v in (8, 10, 12, 15):
@@ -1050,7 +1061,7 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
         elif n == "market":
             out.append(("不用大盤逆風", {"_drop": ["marketWeak"]}))
         else:
-            raise ValueError(f"未知的對照組：{n}（可用：bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
+            raise ValueError(f"未知的對照組：{n}（可用：midcap、bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
     return out
 
 
