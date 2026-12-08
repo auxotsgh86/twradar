@@ -1834,7 +1834,7 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(res["results"][1]["trades"]["全期"]["n"], 0)
         self.assertTrue(B.preset_variants(["midcap"], {}))
         # 排序方式、股票組上限、健檢、敏感度的對照組都能跑
-        for name in ("rank", "review", "sens"):
+        for name in ("rank", "review", "sens", "giveback"):
             self.assertTrue(B.preset_variants([name], {}))
         vs = [("目前", {})] + B.preset_variants(["rank"], {}) + B.preset_variants(["review"], {})[:1]
         conf = B.BTConfig(start=self.dates[80], end=self.dates[-1], split=self.dates[120], variants=vs)

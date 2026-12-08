@@ -911,6 +911,7 @@ def _veto_ids(settings: dict) -> list[str]:
 def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
     """內建的規則對照組：
     flatturn 月線由下彎轉平＋5 日線向上的上車：另開路線（含帶量紅K、相鄰門檻）、只用這條
+    giveback 保本線高原（曾賺 12／15／20% × 回吐到 3／5／7%）、大戶減碼 1.0、保本線＋大戶減碼合併
     rank 排序改用 60 日均量、股價強度；中型股最多佔 1/3、一半
     review 外部健檢建議：量縮豁免限月線未下彎、外資撤出門檻、加碼前提、保本線、大戶減碼
     sens 關鍵參數各 ±20%（約 16 組，跑比較久）
@@ -1026,6 +1027,13 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
             out.append(("另開路線（前 10 日下彎 ≥ 3%）", {"_playbooks": ft("extra"), "flatPriorPct": 3}))
             out.append(("另開路線（近 10 日 ±1%）", {"_playbooks": ft("extra"), "flatNowPct": 1}))
             out.append(("只用月線轉平上車（取代趨勢向上）", {"_playbooks": ft("only")}))
+        elif n == "giveback":   # review 裡保本線 15%→3%／5% 內外都贏：確認是一片高原、不是剛好碰到的尖峰
+            for pk in (12, 15, 20):
+                for fl in (3, 5, 7):
+                    out.append((f"保本線：曾賺 {pk}% 回吐到 {fl}%", {"givebackPeak": pk, "givebackFloor": fl}))
+            out.append(("大戶減碼：週減 ≥ 1.0 百分點", {"whaleDropPts": 1.0}))
+            out.append(("保本線 15%→5%＋大戶減碼 0.5", {"givebackPeak": 15, "givebackFloor": 5, "whaleDropPts": 0.5}))
+            out.append(("保本線 15%→3%＋大戶減碼 0.5", {"givebackPeak": 15, "givebackFloor": 3, "whaleDropPts": 0.5}))
         elif n == "rank":   # 投資組合挑股的排序方式、股票組上限（不改買賣訊號，只改訊號太多時挑哪些）
             out.append(("排序：法人買超 ÷ 60 日均量", {"_score": "flow60"}))
             out.append(("排序：股價強度（收盤 ÷ 季線）", {"_score": "mom"}))
@@ -1120,7 +1128,7 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
         elif n == "market":
             out.append(("不用大盤逆風", {"_drop": ["marketWeak"]}))
         else:
-            raise ValueError(f"未知的對照組：{n}（可用：rank、review、sens、midcap、bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
+            raise ValueError(f"未知的對照組：{n}（可用：giveback、rank、review、sens、midcap、bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
     return out
 
 
