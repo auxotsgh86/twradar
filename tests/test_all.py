@@ -2089,6 +2089,27 @@ class SizingTests(unittest.TestCase):
         self.assertAlmostEqual(e["total"], -0.4 * 50, places=1)
 
 
+class CliHelpTests(unittest.TestCase):
+    def test_help_strings_format(self):
+        """Python 3.14 起 argparse 新增參數時就會檢查說明文字；單獨的 % 會讓整個程式（含服務）啟動失敗。"""
+        import argparse
+        from unittest import mock
+        from twradar import cli
+        orig = argparse._ActionsContainer.add_argument
+
+        def chk(self, *a, **k):
+            act = orig(self, *a, **k)
+            if act.help:
+                self._get_formatter()._expand_help(act)
+            return act
+        with mock.patch.object(argparse._ActionsContainer, "add_argument", chk), \
+                mock.patch("sys.argv", ["twradar", "version"]), mock.patch("sys.stdout"):
+            try:
+                cli.main()
+            except SystemExit:
+                pass
+
+
 class RankCapTests(unittest.TestCase):
     def test_replace_cond(self):
         from twradar.rules import default_playbooks, replace_cond
