@@ -978,9 +978,9 @@ async function viewPaper() {
       <p class="small muted">也可以在伺服器上執行 <code>python3 -m twradar paper --date 今天日期</code> 立即開始。</p></section>`;
     return;
   }
-  if (!s.books.some(b => b.slots === paperBook)) paperBook = s.books[s.books.length - 1].slots;
+  if (!s.books.some(b => (b.book || b.slots) === paperBook)) paperBook = (s.books.find(b => (b.book || b.slots) < 1000) || s.books[0]).book || s.books[0].slots;
   const draw = () => {
-    const b = s.books.find(x => x.slots === paperBook), C = b.curve;
+    const b = s.books.find(x => (x.book || x.slots) === paperBook), C = b.curve;
     const chart = lineChart(C.map(r => r[0].slice(0, 4) + "-" + r[0].slice(4, 6) + "-" + r[0].slice(6)),
       [{values: C.map(r => (r[1] - 1) * 100), color: "var(--up)", width: 2.2, dot: true}, {values: C.map(r => isNum(r[2]) ? (r[2] - 1) * 100 : null), color: "var(--na)", width: 1.6, dot: true}], {h: 240});
     const rows = (xs, f) => xs.length ? xs.map(f).join("") : `<tr><td class="l muted" colspan="9">（無）</td></tr>`;
@@ -990,7 +990,7 @@ async function viewPaper() {
     const shadowTxt = isNum(b.shadowDdPct) ? `影子曲線（假設無熔斷）目前距高點 ${fmt(b.shadowDdPct, 1)}%` : "影子曲線";
     $("#view").innerHTML = `<section class="panel" style="display:flex;flex-direction:column;gap:12px">
       <div class="row between"><div><h2>實盤追蹤（紙上投資組合）</h2><div class="small muted">${esc(b.start)} 起、共 ${b.days} 個交易日・最新 ${esc(b.latest)}・規則版本 ${b.versions.map(esc).join("、")}</div></div>
-        <div class="row"><label class="small muted" for="pbook">資金份數</label><select id="pbook">${s.books.map(x => `<option value="${x.slots}"${x.slots === paperBook ? " selected" : ""}>${x.slots} 份</option>`).join("")}</select></div></div>
+        <div class="row"><label class="small muted" for="pbook">資金份數</label><select id="pbook">${s.books.map(x => `<option value="${x.book || x.slots}"${(x.book || x.slots) === paperBook ? " selected" : ""}>${esc(x.label || x.slots + " 份")}</option>`).join("")}</select></div></div>
       <div class="banner small">每天收盤後照<b>當時</b>的規則決定、隔天開盤成交，記下後不再重算，所以這是完全沒有事後調整的成績。資金平均分成 ${b.slots} 份，訊號比空位多時挑法人 5 日買超最強的（處置股直接剔除，改由候補遞補）；不加碼、不減碼；扣手續費與證交稅。對照組是同一天開始持有 0050（含息）。</div>
       <div class="market"><div><span class="muted small">訊號組合</span><br><b>${upDown(b.totalPct)}</b></div><div><span class="muted small">0050</span><br><b>${upDown(b.benchPct)}</b></div>
         <div><span class="muted small">最大回落（組合／0050）</span><br><b>${fmt(b.maxDD, 2)}% ／ ${fmt(b.benchMaxDD, 2)}%</b></div>

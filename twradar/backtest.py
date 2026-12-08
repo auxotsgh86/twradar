@@ -46,6 +46,8 @@ class BTConfig:
     variants: list[tuple[str, dict]] = field(default_factory=lambda: [("目前設定", {})])
     study: bool = False             # 條件研究（每個條件的區分力）
     scan: bool = False              # 全市場掃描的排序驗證
+    score_mode: str = "flow"        # 排序分數：flow＝法人 5 日買超 ÷ 5 日量；flow60＝÷ 60 日均量；mom＝收盤 ÷ 季線 − 1
+    group_cap: tuple = ()           # 投資組合裡某股票組最多佔幾成，例如 (("中型", 0.34),)
     skip_tags: tuple = ()           # 對照組用：股票組剛好是這些組合（例如 ("中型",)＝不在觀察清單的中型股）就不上車
 
 
@@ -351,8 +353,7 @@ def simulate(hist: History, code: str, dates: list[str], universe: dict, P: dict
         sig_day = d
         if pos is None:
             if light == "go" and tags and not any(set(tags) == set(k) for k in cfg.skip_tags):
-                f5, t5, v5 = r2.get("foreign5d"), r2.get("trust5d"), r2.get("vol5")
-                score = ((f5 or 0) + (t5 or 0)) / (v5 * 5) * 100 if v5 and (f5 is not None or t5 is not None) else None
+                score = rank_score(cfg.score_mode, r2, hist, code, d)
                 pending = ("buy", sorted(tags), rule, sig.get("entryReasons") or [], score)
         else:
             h = sig.get("hold") or {}
@@ -442,19 +443,40 @@ def stop_distance(hist: History, code: str, d: str, n: int = 20) -> float | None
     return min(max(2 * sum(trs) / len(trs), RISK_STOP[0]), RISK_STOP[1])
 
 
+def rank_score(mode: str, r: dict, hist: "History", code: str, d: str) -> float | None:
+    """投資組合挑股的排序分數（越大越優先）。"""
+    if mode == "mom":
+        c, m = r.get("close"), r.get("ma60")
+        return (c / m - 1) * 100 if c and m else None
+    f5, t5 = r.get("foreign5d"), r.get("trust5d")
+    if f5 is None and t5 is None:
+        return None
+    if mode == "flow60":
+        q = hist._tail(hist.q[code], hist.qd[code], d, 61)[1:]     # 跟 vol5 一樣不含當日、以張計
+        vs = [x["volume"] / 1000 for x in q if x.get("volume")]
+        v = sum(vs) / len(vs) if len(vs) >= 40 else None
+    else:
+        v = r.get("vol5")
+    return ((f5 or 0) + (t5 or 0)) / (v * 5) * 100 if v else None
+
+
 def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, slots: int, fee: float, tax: float,
-              rank: bool = False, sizing: str = "equal", breaker: bool = False) -> dict:
+              rank: bool = False, sizing: str = "equal", breaker: bool = False, group_cap: tuple = ()) -> dict:
     """把交易放進一個真實的投資組合：資金分成 slots 份，訊號來時有空位才買（同一天多檔時依代號順序），
     每次買進用「當時總資產 ÷ slots」；開盤成交、逐日以收盤計價，沒用到的錢放現金（不計利息）。
     簡化：不含加碼與減碼（每筆一次買進、一次賣出）。
     sizing="risk"：每筆金額＝總資產 × RISK_PCT% ÷ 停損距離（波動大的買少、波動小的買多），上限 RISK_CAP 份。
     breaker=True：組合從高點回落達 BREAKER[0]% 時不再上車，影子曲線（假設無熔斷、照常買賣）或組合本身回到高點 BREAKER[1]% 以內才恢復。"""
-    s_curve = dict(portfolio(trades, hist, dates, split, slots, fee, tax, rank=rank, sizing=sizing, breaker=False)["full"]) if breaker else {}
+    s_curve = dict(portfolio(trades, hist, dates, split, slots, fee, tax, rank=rank, sizing=sizing, breaker=False,
+                             group_cap=group_cap)["full"]) if breaker else {}
+    caps = {g: max(1, int(slots * f + 1e-9)) for g, f in group_cap}
     by_in: dict[str, list] = {}
     by_out: dict[str, list] = {}
     key = (lambda t: (t["entry"], -(t.get("score") if t.get("score") is not None else -1e9), t["code"])) if rank \
         else (lambda t: (t["entry"], t["code"]))
+    trades_by_k = {}
     for k, t in enumerate(sorted(trades, key=key)):
+        trades_by_k[k] = t
         by_in.setdefault(t["entry"], []).append((k, t))
         if t["reason"] != "期末未平倉":
             by_out.setdefault(t["exit"], []).append(k)
@@ -479,6 +501,9 @@ def portfolio(trades: list[dict], hist: History, dates: list[str], split: str, s
                 halted_skips += 1
                 continue
             if len(pos) >= slots:
+                skipped += 1
+                continue
+            if caps and any(g in t["tags"] and sum(g in trades_by_k[j]["tags"] for j in pos) >= n for g, n in caps.items()):
                 skipped += 1
                 continue
             p = px(t["code"], d, "open")
@@ -724,6 +749,10 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
         P = {**P0, **pover}
         rcache = rec_caches.setdefault(tuple(P.get(k) for k in INDICATOR_PARAMS), {})
         vcfg = dataclasses.replace(cfg, max_adds=over["_maxAdds"]) if "_maxAdds" in over else cfg
+        if "_score" in over:
+            vcfg = dataclasses.replace(vcfg, score_mode=over["_score"])
+        if "_groupCap" in over:
+            vcfg = dataclasses.replace(vcfg, group_cap=tuple((g, f) for g, f in over["_groupCap"]))
         if "_skipTags" in over:
             vcfg = dataclasses.replace(vcfg, skip_tags=tuple(tuple(k) for k in over["_skipTags"]))
         events: list | None = [] if vi == 0 else None   # 事件研究只對目前設定做
@@ -738,8 +767,9 @@ def run(db: DB, settings: dict, cfg: BTConfig, progress=None) -> dict:
                "byTag": {tag: summarize_trades([t for t in trades if tag in t["tags"]], cfg.split)
                          for tag in sorted({x for t in trades for x in t["tags"]})}}
         fee_, tax_ = P.get("feePct", 0.1425) / 100, P.get("taxPct", 0.3) / 100
-        pf = {str(n): portfolio(trades, hist, dates, cfg.split, n, fee_, tax_) for n in SLOTS}
-        pf.update({f"{n}排序": portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True) for n in RANKED})
+        gc = vcfg.group_cap
+        pf = {str(n): portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, group_cap=gc) for n in SLOTS}
+        pf.update({f"{n}排序": portfolio(trades, hist, dates, cfg.split, n, fee_, tax_, rank=True, group_cap=gc) for n in RANKED})
         # 報酬拆解：扣掉跟著 0050 動的部分（β）之後，還剩多少 α（見 alpha.py）
         res["alpha"] = {k: decompose(pf[k]["full"], bench0050, cfg.split, extra={"股票池等權": eqw})
                         for k in ("10排序", "20排序", "30排序") if k in pf}
@@ -881,6 +911,9 @@ def _veto_ids(settings: dict) -> list[str]:
 def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
     """內建的規則對照組：
     flatturn 月線由下彎轉平＋5 日線向上的上車：另開路線（含帶量紅K、相鄰門檻）、只用這條
+    rank 排序改用 60 日均量、股價強度；中型股最多佔 1/3、一半
+    review 外部健檢建議：量縮豁免限月線未下彎、外資撤出門檻、加碼前提、保本線、大戶減碼
+    sens 關鍵參數各 ±20%（約 16 組，跑比較久）
     midcap 不上中型股（不在清單的／含清單）、不上上櫃、兩者都不上、只上大型
     bias 月線乖離上限（8／10／12／15%）、回測月線限近 3／5 日、兩者合併
     quiet   量縮不停損的穩健性：門檻 0.7～1.0 倍、只套停損／獲利出場、＋法人剛開始連買、不加碼
@@ -993,6 +1026,32 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
             out.append(("另開路線（前 10 日下彎 ≥ 3%）", {"_playbooks": ft("extra"), "flatPriorPct": 3}))
             out.append(("另開路線（近 10 日 ±1%）", {"_playbooks": ft("extra"), "flatNowPct": 1}))
             out.append(("只用月線轉平上車（取代趨勢向上）", {"_playbooks": ft("only")}))
+        elif n == "rank":   # 投資組合挑股的排序方式、股票組上限（不改買賣訊號，只改訊號太多時挑哪些）
+            out.append(("排序：法人買超 ÷ 60 日均量", {"_score": "flow60"}))
+            out.append(("排序：股價強度（收盤 ÷ 季線）", {"_score": "mom"}))
+            out.append(("中型股最多佔 1/3", {"_groupCap": [("中型", 1 / 3)]}))
+            out.append(("中型股最多佔一半", {"_groupCap": [("中型", 0.5)]}))
+        elif n == "review":   # 外部健檢建議（2026-12-07）
+            from .rules import default_playbooks, replace_cond
+            out.append(("量縮豁免：月線下彎時不適用", {"_playbooks": replace_cond(
+                default_playbooks(), "notVolQuiet", {"any": ["notVolQuiet", "ma20Down"]})}))
+            out.append(("外資撤出：期貨 5000 口、台幣 0.8%", {"foreignFutChgLots": 5000, "foreignFxPct": 0.8}))
+            out.append(("外資撤出：期貨 8000 口、台幣 1.0%", {"foreignFutChgLots": 8000, "foreignFxPct": 1.0}))
+            out.append(("加碼前提：獲利 ≥ 5%", {"addMinProfit": 5}))
+            out.append(("加碼前提：獲利 ≥ 8%", {"addMinProfit": 8}))
+            out.append(("保本線：曾賺 15% 回吐到 3%", {"givebackPeak": 15, "givebackFloor": 3}))
+            out.append(("保本線：曾賺 15% 回吐到 5%", {"givebackPeak": 15, "givebackFloor": 5}))
+            out.append(("大戶減碼：週減 ≥ 0.2 百分點", {"whaleDropPts": 0.2}))
+            out.append(("大戶減碼：週減 ≥ 0.5 百分點", {"whaleDropPts": 0.5}))
+        elif n == "sens":   # 參數敏感度：關鍵參數各 ±20%，看績效會不會突然崩掉
+            from .analysis import DEFAULT_RULES
+            for k, lab in (("stopLossPct", "停損"), ("profitTargetPct", "獲利目標"), ("volQuietRatio", "量縮門檻"),
+                           ("inst5dPct", "法人 5 日買超"), ("volRatio", "帶量紅 K 量比"), ("pullbackPct", "回測月線距離"),
+                           ("breakMaPct", "跌破月線幅度"), ("biasHighPct", "乖離過大")):
+                v0 = {p["id"]: p["value"] for p in (settings or {}).get("params") or []}.get(k, DEFAULT_RULES[k])
+                for f in (0.8, 1.2):
+                    v = round(v0 * f, 4)
+                    out.append((f"{lab} {v:g}（{'−' if f < 1 else '+'}20%）", {k: v}))
         elif n == "midcap":   # 中型股（不在觀察清單）樣本內每半年都賠：不上車，空出的位子讓其他股票遞補
             out.append(("不上中型（清單內的照上）", {"_skipTags": [("中型",)]}))
             out.append(("不上中型（含清單內的）", {"_skipTags": [("中型",), ("中型", "觀察清單")]}))
@@ -1061,7 +1120,7 @@ def preset_variants(names: list[str], settings: dict) -> list[tuple[str, dict]]:
         elif n == "market":
             out.append(("不用大盤逆風", {"_drop": ["marketWeak"]}))
         else:
-            raise ValueError(f"未知的對照組：{n}（可用：midcap、bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
+            raise ValueError(f"未知的對照組：{n}（可用：rank、review、sens、midcap、bias、quiet、accel、flatturn、v08、v07、audit、v06、neon、largecap、climate、climate-grid、v05、tdcc、settled、trial、bullhold、bullstop、bullstop-grid、bull、veto、inst1d、market、v04、v03）")
     return out
 
 

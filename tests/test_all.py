@@ -1371,7 +1371,7 @@ class BacktestTests(unittest.TestCase):
             self.assertEqual([r["date"] for r in nav], ds)
             self.assertAlmostEqual(nav[0]["equity"], 1.0)
             for b in paper.BOOKS:
-                self.assertTrue(all(r["npos"] <= b for r in self.db.q("SELECT npos FROM paper_nav WHERE book=?", (b,))))
+                self.assertTrue(all(r["npos"] <= paper.slots_of(b) for r in self.db.q("SELECT npos FROM paper_nav WHERE book=?", (b,))))
             buys = self.db.q("SELECT * FROM paper_log WHERE side='買進' ORDER BY date")
             self.assertTrue(buys, "測試資料應該要有買進")
             P = {**DEFAULT_RULES, **{p["id"]: p["value"] for p in S["params"]}}
@@ -1383,7 +1383,11 @@ class BacktestTests(unittest.TestCase):
                 self.assertEqual(evaluate(h.rec(r["code"], r["sig_date"], P), {"code": r["code"]}, P, S)["light"], "go")
             first = [dict(x) for x in self.db.q("SELECT * FROM paper_nav ORDER BY book, date")]
             s = paper.summary(self.db)
-            self.assertEqual({b["slots"] for b in s["books"]}, set(paper.BOOKS))
+            self.assertEqual({b["book"] for b in s["books"]}, set(paper.BOOKS))
+            self.assertEqual({b["book"]: b["slots"] for b in s["books"]}[1020], 20)
+            self.assertTrue(paper._skipped(1020, {"中型"}))
+            self.assertFalse(paper._skipped(1020, {"中型", "觀察清單"}))
+            self.assertFalse(paper._skipped(20, {"中型"}))
             self.assertEqual(s["books"][0]["latest"], ds[-1])
             # 之後再往前推，過去的紀錄不變
             paper.step(self.db, S, self.dates[-1])
@@ -1822,6 +1826,16 @@ class BacktestTests(unittest.TestCase):
         self.assertGreater(res["results"][0]["trades"]["全期"]["n"], 0)
         self.assertEqual(res["results"][1]["trades"]["全期"]["n"], 0)
         self.assertTrue(B.preset_variants(["midcap"], {}))
+        # 排序方式、股票組上限、健檢、敏感度的對照組都能跑
+        for name in ("rank", "review", "sens"):
+            self.assertTrue(B.preset_variants([name], {}))
+        vs = [("目前", {})] + B.preset_variants(["rank"], {}) + B.preset_variants(["review"], {})[:1]
+        conf = B.BTConfig(start=self.dates[80], end=self.dates[-1], split=self.dates[120], variants=vs)
+        res2 = B.run(self.db, self.st.get(), conf)
+        self.assertEqual(len(res2["results"]), len(vs))
+        # 排序與上限不改買賣訊號，只改投資組合挑哪些
+        self.assertEqual(res2["results"][0]["trades"], res2["results"][1]["trades"])
+        self.assertEqual(res2["results"][0]["trades"], res2["results"][3]["trades"])
         from twradar import compare
         txt = compare.render(json.loads(B.to_json(res)))
         self.assertIn("全不上", txt)
@@ -2073,6 +2087,27 @@ class SizingTests(unittest.TestCase):
         e = portfolio(trades[:1], h, days, days[30], 2, 0, 0, rank=True)
         self.assertAlmostEqual(r["total"], -0.4 * 20, places=1)
         self.assertAlmostEqual(e["total"], -0.4 * 50, places=1)
+
+
+class RankCapTests(unittest.TestCase):
+    def test_replace_cond(self):
+        from twradar.rules import default_playbooks, replace_cond
+        pb = replace_cond(default_playbooks(), "notVolQuiet", {"any": ["notVolQuiet", "ma20Down"]})
+        txt = json.dumps(pb, ensure_ascii=False)
+        self.assertIn('"ma20Down"', txt)
+        self.assertEqual(txt.count('"ma20Down"'), json.dumps(default_playbooks()).count('"notVolQuiet"'))
+
+    def test_group_cap(self):
+        from twradar import backtest as B
+
+        class H:
+            adj = {c: {d: {"open": 10, "close": 10} for d in ("20260105", "20260106", "20260107")} for c in ("A", "B", "C", "D")}
+        tr = [{"code": c, "entry": "20260105", "exit": "20260107", "reason": "停損", "tags": [g], "score": sc}
+              for c, g, sc in (("A", "中型", 4), ("B", "中型", 3), ("C", "中型", 2), ("D", "大型", 1))]
+        full = B.portfolio(tr, H, ["20260105", "20260106", "20260107"], "20260106", 4, 0, 0, rank=True)
+        capped = B.portfolio(tr, H, ["20260105", "20260106", "20260107"], "20260106", 4, 0, 0, rank=True, group_cap=(("中型", 0.5),))
+        self.assertEqual(full["taken"], 4)
+        self.assertEqual(capped["taken"], 3)   # 中型最多 2 檔，第 3 檔中型被跳過、大型照買
 
 
 class TickflowTests(unittest.TestCase):

@@ -273,6 +273,19 @@ def flatturn_playbooks(mode: str = "extra", red_k: bool = False) -> dict:
     return pb
 
 
+def replace_cond(pb: dict, old: str, new) -> dict:
+    """把 playbooks 裡所有的條件 old 換成 new（new 可以是組合條件）。"""
+    def walk(w):
+        if w == old:
+            return new
+        if isinstance(w, dict):
+            return {k: walk(v) for k, v in w.items()}
+        if isinstance(w, list):
+            return [walk(v) for v in w]
+        return w
+    return {k: [{**r, "when": walk(r.get("when"))} for r in v] for k, v in pb.items()}
+
+
 def veto_with(*conds: str) -> dict:
     """以 v0.5 為底，否決條件另外加上 conds（任一成立就不上車）。"""
     pb = v05_playbooks()

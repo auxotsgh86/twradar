@@ -415,7 +415,7 @@ def run_paper(cfg, args) -> int:
         print("實盤追蹤還沒開始：收盤分析完成後會自動從當天開始記錄（或用 --date 指定今天）。")
         return 0
     for b in s["books"]:
-        print(f"{b['slots']:>2} 份｜{b['start']}～{b['latest']}（{b['days']} 天）｜資產 {b['totalPct']:+.2f}%（回落 {b['maxDD']}%）"
+        print(f"{b['label']}｜{b['start']}～{b['latest']}（{b['days']} 天）｜資產 {b['totalPct']:+.2f}%（回落 {b['maxDD']}%）"
               + ("｜⚠ 熔斷中" if b.get("halted") else "")
               + f"｜0050 {b['benchPct'] if b['benchPct'] is not None else '—'}%（回落 {b['benchMaxDD']}%）"
               f"｜持股 {b['npos']} 檔、現金 {b['cashPct']}%｜已出場 {b['closed']} 筆"
@@ -748,7 +748,7 @@ def main(argv=None) -> None:
     bt.add_argument("--universe", default="auto", help="auto（預設）、watchlist，或 CSV 檔（代號,組別）")
     bt.add_argument("--grid", action="append", default=[], help="參數組合，例：--grid profitTargetPct=8,10,15（可重複）")
     bt.add_argument("--compare", action="append", default=[],
-                    help="規則對照組：tdcc（集保籌碼集中）、settled（起漲前籌碼沉澱）、trial（試單）、bullhold／bullstop／bull（依大盤環境調整出場）、v04／v03（前幾版規則）、veto（否決條件逐條拿掉）、inst1d（法人改回看單日）、v07（前一版）、v08（A＋B）、accel（斜率×量×法人慣性）、quiet（量縮不停損穩健性）、flatturn（月線轉平上車）、bias（月線乖離上限、回測限近幾日）、midcap（不上中型／上櫃股）、audit、market（不用大盤逆風），可用逗號合併")
+                    help="規則對照組：tdcc（集保籌碼集中）、settled（起漲前籌碼沉澱）、trial（試單）、bullhold／bullstop／bull（依大盤環境調整出場）、v04／v03（前幾版規則）、veto（否決條件逐條拿掉）、inst1d（法人改回看單日）、v07（前一版）、v08（A＋B）、accel（斜率×量×法人慣性）、quiet（量縮不停損穩健性）、flatturn（月線轉平上車）、bias（月線乖離上限、回測限近幾日）、midcap（不上中型／上櫃股）、rank（排序方式、股票組上限）、review（外部健檢建議）、sens（參數 ±20%）、audit、market（不用大盤逆風），可用逗號合併")
     bt.add_argument("--no-study", action="store_true", help="不做條件研究")
     bt.add_argument("--no-scan", action="store_true", help="不做全市場掃描驗證")
     bt.add_argument("--max-adds", type=int, default=2)

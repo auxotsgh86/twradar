@@ -28,7 +28,22 @@ from .dates import to_date
 from .db import DB
 from .tracking import WARMUP, _back, _quarter_start, _trading, rules_version
 
-BOOKS = (10, 20, 30)
+BOOKS = (10, 20, 30, 1020)
+# 帳本編號 ≥ 1000 是對照帳本：份數＝編號 % 1000，另外不上車某些股票組（股票組剛好是這些組合時跳過）
+VARIANTS = {1020: {"label": "20 份・不上中型", "skip": [("中型",)]}}
+
+
+def slots_of(book: int) -> int:
+    return book % 1000
+
+
+def label_of(book: int) -> str:
+    return (VARIANTS.get(book) or {}).get("label") or f"{slots_of(book)} 份"
+
+
+def _skipped(book: int, tags) -> bool:
+    ts = set(tags or ())
+    return any(ts == set(k) for k in (VARIANTS.get(book) or {}).get("skip", []))
 BENCH = "0050"
 BACKUP_N = 3              # 每日每本帳保留前 3 檔候補上車股（清單買不到時照順序遞補）
 
@@ -168,10 +183,10 @@ def _step_shadow(c, db: DB, book: int, d: str, prev: str | None, hist: History, 
             c.execute("DELETE FROM paper_shadow_pos WHERE book=? AND code=?", (book, o["code"]))
             del s_pos[o["code"]]
         else:
-            if ok and len(s_pos) < book and o["code"] not in s_pos:
+            if ok and len(s_pos) < slots_of(book) and o["code"] not in s_pos:
                 s_eq_open = s_cash + sum((_units(hist, p, fee) or 0) * (s_open_px[cd] if cd in s_open_px else (_last(hist, cd, prev or d) or 0))
                                          for cd, p in s_pos.items())
-                alloc = min(s_cash, s_eq_open / book)
+                alloc = min(s_cash, s_eq_open / slots_of(book))
                 if alloc > 0:
                     s_cash -= alloc
                     p = {"book": book, "code": o["code"], "entry_date": d, "entry_px": raw["open"] or raw["close"], "alloc": alloc}
@@ -197,10 +212,10 @@ def _step_shadow(c, db: DB, book: int, d: str, prev: str | None, hist: History, 
     s_peak = max(s_base_peak, s_eq)
     s_dd = (s_eq / s_peak - 1) * 100 if s_peak else 0.0
     # 4. 影子收盤買單（無熔斷、同樣剔除次日處置股）
-    s_free = book - len(s_pos) + s_sells
+    s_free = slots_of(book) - len(s_pos) + s_sells
     s_cands = []
     for cd in uni:
-        if cd in s_pos or cd in disp_next:
+        if cd in s_pos or cd in disp_next or _skipped(book, uni.get(cd)):
             continue
         sig, sc = entry_fn(cd)
         if sig and sig["light"] == "go" and sig.get("rule") != "加碼":
@@ -280,13 +295,13 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                     c.execute("DELETE FROM paper_pos WHERE book=? AND code=?", (book, o["code"]))
                     del pos[o["code"]]
                 else:
-                    if not ok or len(pos) >= book or o["code"] in pos:
+                    if not ok or len(pos) >= slots_of(book) or o["code"] in pos:
                         logs.append((book, d, o["code"], "未成交", None, 0.0, None, o["rule"],
                                      "停牌或無開盤價" if not ok else "沒有空的份數", o["sig_date"], ver))
                     else:
                         eq = cash + sum((_units(hist, p, fee) or 0) * (open_px[cd] if cd in open_px else (_last(hist, cd, prev or d) or 0))
                                         for cd, p in pos.items())
-                        alloc = min(cash, eq / book)
+                        alloc = min(cash, eq / slots_of(book))
                         if alloc > 0:
                             cash -= alloc
                             p = {"book": book, "code": o["code"], "entry_date": d, "entry_px": raw["open"] or raw["close"],
@@ -319,10 +334,10 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
             prev_halted = bool(prev_nav and prev_nav["halted"])
             halted, peak = breaker_step(prev_halted, eq, base_peak, s_dd)
             # 4. 收盤判定：上車候選（次日處置股直接剔除，改由候補遞補），依分數填滿空出的份數（熔斷時不下新的買單）
-            free = 0 if halted else book - len(pos) + sells
+            free = 0 if halted else slots_of(book) - len(pos) + sells
             cands, excluded = [], []
             for cd in uni:
-                if cd in pos:
+                if cd in pos or _skipped(book, uni.get(cd)):
                     continue
                 sig, sc = entry(cd)
                 if sig and sig["light"] == "go" and sig.get("rule") != "加碼":
@@ -432,15 +447,15 @@ def summary(db: DB, books=BOOKS, log_n: int = 40, S: dict | None = None) -> dict
             w = None
             if o["side"] == "buy":
                 if eq:
-                    alloc = min(max(0.0, rem_cash), eq / book)
+                    alloc = min(max(0.0, rem_cash), eq / slots_of(book))
                     rem_cash = max(0.0, rem_cash - alloc)
                     w = round(alloc / eq, 6)
                 else:
-                    w = round(1 / book, 6)
+                    w = round(1 / slots_of(book), 6)
             orders.append({**o, "name": names.get(o["code"], ""), "close": px.get(o["code"]),
                            "alert": alerts.get(o["code"]), "weight": w})
         backups = [{**r, "name": names.get(r["code"], ""), "close": px.get(r["code"]),
-                    "alert": alerts.get(r["code"]), "weight": round(1 / book, 6)} for r in raw_backups]
+                    "alert": alerts.get(r["code"]), "weight": round(1 / slots_of(book), 6)} for r in raw_backups]
         excluded = [{**r, "name": names.get(r["code"], ""), "close": px.get(r["code"]),
                      "alert": alerts.get(r["code"])} for r in raw_excluded]
         logs = [dict(r, name=names.get(r["code"], "")) for r in
@@ -451,7 +466,7 @@ def summary(db: DB, books=BOOKS, log_n: int = 40, S: dict | None = None) -> dict
         s_dd = round((s_last["equity"] / s_last["peak"] - 1) * 100, 2) if s_last and s_last["peak"] else None
         s_tot = round((s_last["equity"] - 1) * 100, 2) if s_last and s_last["equity"] is not None else None
         out["books"].append({
-            "slots": book, "start": nav[0]["date"], "latest": last, "days": len(nav),
+            "book": book, "label": label_of(book), "slots": slots_of(book), "start": nav[0]["date"], "latest": last, "days": len(nav),
             "totalPct": round((eq - 1) * 100, 2),
             "halted": bool(nav[-1].get("halted")),
             "ddPct": round((eq / pk - 1) * 100, 2) if pk else None,

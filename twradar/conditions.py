@@ -373,6 +373,14 @@ def inst_turn(c: Ctx) -> Res:
     return Res(PASS, "法人由賣轉買") if t else Res(FAIL, need="法人由賣轉買")
 
 
+@condition("ma20Down", "月線下彎", "hold", (), ("ma20", "ma20Prev"), "今日月線 < 昨日月線（對照組「量縮豁免限月線未下彎」用）")
+def ma20_down(c: Ctx) -> Res:
+    ma20, prev = c.g("ma20"), c.g("ma20Prev")
+    if ma20 is None or prev is None:
+        return Res(NA)
+    return Res(PASS, "月線下彎") if ma20 < prev else Res(FAIL, need="月線下彎")
+
+
 @condition("trendUp", "月線走平或上揚", "any", (), ("ma20", "ma20Prev", "ma5"), "今日月線 ≥ 昨日月線，或 5 日線 > 月線")
 def trend_up(c: Ctx) -> Res:
     ma20, prev, ma5 = c.g("ma20"), c.g("ma20Prev"), c.g("ma5")
