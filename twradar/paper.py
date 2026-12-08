@@ -30,7 +30,9 @@ from .tracking import WARMUP, _back, _quarter_start, _trading, rules_version
 
 BOOKS = (10, 20, 30, 1020)
 # 帳本編號 ≥ 1000 是對照帳本：份數＝編號 % 1000，另外不上車某些股票組（股票組剛好是這些組合時跳過）
-VARIANTS = {1020: {"label": "20 份・不上中型", "skip": [("中型",)]}}
+# cap：某股票組（持股＋新買單）最多佔幾成
+VARIANTS = {1020: {"label": "20 份・不上中型", "skip": [("中型",)]},
+            2020: {"label": "20 份・中型最多 1/3", "cap": [("中型", 1 / 3)]}}
 
 
 def slots_of(book: int) -> int:
@@ -39,6 +41,24 @@ def slots_of(book: int) -> int:
 
 def label_of(book: int) -> str:
     return (VARIANTS.get(book) or {}).get("label") or f"{slots_of(book)} 份"
+
+
+def _pick(book: int, ordered: list, keep: set, uni: dict, free: int) -> tuple[list, list]:
+    """依序挑 free 檔；有股票組上限的帳本，持股（keep）＋已挑的該組檔數不能超過上限。回傳 (挑中, 其餘)。"""
+    caps = {g: max(1, int(slots_of(book) * f + 1e-9)) for g, f in (VARIANTS.get(book) or {}).get("cap", [])}
+    if not caps:
+        return ordered[:max(0, free)], ordered[max(0, free):]
+    cnt = {g: sum(g in (uni.get(cd) or ()) for cd in keep) for g in caps}
+    took, rest = [], []
+    for it in ordered:
+        tags = uni.get(it[1]) or ()
+        if len(took) < free and all(not (g in tags and cnt[g] >= n) for g, n in caps.items()):
+            took.append(it)
+            for g in caps:
+                cnt[g] += g in tags
+        else:
+            rest.append(it)
+    return took, rest
 
 
 def _skipped(book: int, tags) -> bool:
@@ -198,6 +218,7 @@ def _step_shadow(c, db: DB, book: int, d: str, prev: str | None, hist: History, 
     # 2. 影子收盤判定：持有中出場
     s_sells = 0
     s_pending = {r["code"] for r in db.q("SELECT code FROM paper_shadow_order WHERE book=?", (book,))}
+    s_selling = set(s_pending)
     for cd, p in s_pos.items():
         if cd in s_pending:
             continue
@@ -206,6 +227,7 @@ def _step_shadow(c, db: DB, book: int, d: str, prev: str | None, hist: History, 
             c.execute("INSERT OR REPLACE INTO paper_shadow_order(book,code,side,sig_date,score) VALUES(?,?,?,?,?)",
                       (book, cd, "sell", d, None))
             s_sells += 1
+            s_selling.add(cd)
     # 3. 影子收盤計價
     s_held = sum((_units(hist, p, fee) or 0) * (_last(hist, cd, d) or 0) for cd, p in s_pos.items())
     s_eq = s_cash + s_held
@@ -220,7 +242,8 @@ def _step_shadow(c, db: DB, book: int, d: str, prev: str | None, hist: History, 
         sig, sc = entry_fn(cd)
         if sig and sig["light"] == "go" and sig.get("rule") != "加碼":
             s_cands.append((-(sc if sc is not None else -1e9), cd, sc))
-    for _, cd, sc in sorted(s_cands)[:max(0, s_free)]:
+    s_take, _ = _pick(book, sorted(s_cands), set(s_pos) - s_selling, uni, s_free)
+    for _, cd, sc in s_take:
         c.execute("INSERT OR REPLACE INTO paper_shadow_order(book,code,side,sig_date,score) VALUES(?,?,?,?,?)",
                   (book, cd, "buy", d, sc))
     c.execute("INSERT OR REPLACE INTO paper_shadow_nav(book,date,equity,cash,npos,peak) VALUES(?,?,?,?,?,?)",
@@ -315,6 +338,7 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
             # 2. 收盤判定：持有中的股票
             sells = 0
             pending = {r["code"] for r in db.q("SELECT code FROM paper_order WHERE book=?", (book,))}
+            selling = set(pending)
             for cd, p in pos.items():
                 if cd in pending:        # 賣單還沒成交（停牌）
                     continue
@@ -323,6 +347,7 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                     c.execute("INSERT OR REPLACE INTO paper_order(book,code,side,sig_date,rule,why,score) VALUES(?,?,?,?,?,?,?)",
                               (book, cd, "sell", d, h.get("rule") or "", "、".join((h.get("reasons") or [])[:3]), None))
                     sells += 1
+                    selling.add(cd)
             # 3. 收盤計價與熔斷（回落 ≥ 15% 停買；影子資金曲線或組合本身回到高點 −10% 以內即恢復）
             held = sum((_units(hist, p, fee) or 0) * (_last(hist, cd, d) or 0) for cd, p in pos.items())
             eq = cash + held
@@ -345,16 +370,15 @@ def _day(db: DB, S: dict, trading: list[str], d: str, books: list[int]) -> None:
                         excluded.append((-(sc if sc is not None else -1e9), cd, sig, sc))
                     else:
                         cands.append((-(sc if sc is not None else -1e9), cd, sig, sc))
-            ordered = sorted(cands)
-            take = max(0, free)
-            for _, cd, sig, sc in ordered[:take]:
+            took, rest = _pick(book, sorted(cands), set(pos) - selling, uni, max(0, free))
+            for _, cd, sig, sc in took:
                 c.execute("INSERT OR REPLACE INTO paper_order(book,code,side,sig_date,rule,why,score) VALUES(?,?,?,?,?,?,?)",
                           (book, cd, "buy", d, sig.get("rule") or "", "、".join((sig.get("entryReasons") or [])[:3]), sc))
             book_backups[str(book)] = {
                 "date": d,
                 "rows": [{"code": cd, "sig_date": d, "rule": sig.get("rule") or "",
                           "why": "、".join((sig.get("entryReasons") or [])[:3]), "score": sc}
-                         for _, cd, sig, sc in ordered[take:take + BACKUP_N]],
+                         for _, cd, sig, sc in _pick(book, rest, set(pos) - selling | {x[1] for x in took}, uni, BACKUP_N)[0]],
                 "excluded": [{"code": cd, "sig_date": d, "rule": sig.get("rule") or "", "score": sc}
                              for _, cd, sig, sc in sorted(excluded)],
             }

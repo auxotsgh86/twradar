@@ -1388,6 +1388,13 @@ class BacktestTests(unittest.TestCase):
             self.assertTrue(paper._skipped(1020, {"中型"}))
             self.assertFalse(paper._skipped(1020, {"中型", "觀察清單"}))
             self.assertFalse(paper._skipped(20, {"中型"}))
+            # 中型最多 1/3（20 份 → 6 檔）：已持有 5 檔中型，只能再挑 1 檔中型，大型照挑
+            uni = {f"M{i}": {"中型"} for i in range(9)} | {"L1": {"大型"}, "L2": {"大型", "中型"}}
+            ordered = [(0, "M5"), (1, "M6"), (2, "L1"), (3, "M7"), (4, "L2")]
+            took, rest = paper._pick(2020, ordered, {f"M{i}" for i in range(5)}, uni, 3)
+            self.assertEqual([x[1] for x in took], ["M5", "L1"])
+            self.assertEqual([x[1] for x in rest], ["M6", "M7", "L2"])
+            self.assertEqual(paper._pick(20, ordered, set(), uni, 2)[0], ordered[:2])
             self.assertEqual(s["books"][0]["latest"], ds[-1])
             # 之後再往前推，過去的紀錄不變
             paper.step(self.db, S, self.dates[-1])
